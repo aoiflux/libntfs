@@ -85,8 +85,13 @@ v0.3.6.
 - **NTFS-W2.** `WalkConfig.StopOnReadError` and `WalkConfig.OnSkip`, with
   `SkipReason` and the constants `SkipReadError`, `SkipUnaddressable`,
   `SkipCorruptRecord`, `SkipTornRecord` and `SkipPartialRecord`. `WalkMFT`,
-  `WalkFiles` and the new `ReportWithConfig` honour them. The type and
-  `SkipReadError`'s value match libfat and libxfat.
+  `WalkFiles` and the new `ReportWithConfig` honour them. `WalkFiles` and
+  `ReportWithConfig` file each record under its name, so with either option
+  set they also refuse or report, as `corrupt-record`, a live record one of
+  whose `$FILE_NAME`s does not parse. Otherwise they would file it under a
+  guessed path (the 8.3 name, or `/$ORPHAN`), or, in a report, leave it out,
+  and file its children under the guess too. Those children now go under
+  `/$ORPHAN`. The type and `SkipReadError`'s value match libfat and libxfat.
 - `(*Volume).MFTRecordInUse`, the `$MFT` `$BITMAP`'s answer for one record.
   Together with `GetMFTEntry` and `AttributeListError` it tells a free record
   from an unreadable or a partial one.
@@ -116,6 +121,9 @@ v0.3.6.
 - Unaddressable records in a sparse run and past the runs, free records that
   stay silent, and an `$MFT` bitmap that is missing, short, or does not mark
   record 0.
+- A live directory whose long name does not parse, a file inside it, and a
+  file with no name left: the path walks report both damaged records and file
+  the child under `/$ORPHAN`, while `WalkMFT` delivers them.
 - `MFTRecordInUse`'s three outcomes, and concurrent walks with separate
   `OnSkip` callbacks under `-race`.
 - The reachable zeroed INDX block, and the torn reparse-point record.

@@ -149,7 +149,8 @@ type pathIndex struct {
 	meta map[uint64]pathMeta
 }
 
-// buildPathIndex reads every parsable record's name and parent reference.
+// buildPathIndex reads every parsable record's name and parent reference, as
+// the first pass of a walk given cfg.
 //
 // It is a full pass over the MFT. Nothing cheaper exists: a path cannot be
 // resolved until its ancestors' names are known, and an ancestor may sit at any
@@ -157,9 +158,24 @@ type pathIndex struct {
 func (v *Volume) buildPathIndex(ctx context.Context, cfg WalkConfig) (*pathIndex, error) {
 	idx := &pathIndex{meta: make(map[uint64]pathMeta)}
 
+	// A guaranteed walk files no live record under a name it had to guess. One
+	// whose $FILE_NAMEs do not all parse is reported in the second pass, so it
+	// is left out here, and its children are filed under OrphanDir, as for any
+	// directory the walk skips; otherwise they would sit under its 8.3 name.
+	var bitmap []byte
+	if cfg.guaranteed() {
+		var err error
+		if bitmap, err = v.mftBitmap(); err != nil {
+			return nil, err
+		}
+	}
+
 	// WalkMFT delivers from one goroutine in entry order, so the map needs no
 	// synchronisation of its own even when the parse pool is wide.
-	err := v.WalkMFT(ctx, cfg, func(entryNum uint64, e *MFTEntry) error {
+	err := v.WalkMFT(ctx, pathIndexConfig(cfg), func(entryNum uint64, e *MFTEntry) error {
+		if bitmap != nil && mftBitmapBit(bitmap, entryNum) && fileNameError(e) != nil {
+			return nil
+		}
 		fn, err := e.GetFileName()
 		if err != nil || fn == nil || fn.Name == "" {
 			return nil
@@ -239,6 +255,18 @@ func pathIndexConfig(cfg WalkConfig) WalkConfig {
 	return cfg
 }
 
+// fileNameError is why one of e's $FILE_NAMEs does not parse, or nil when all
+// of them do. A record with none, such as an extension record, has nothing
+// lost. Any lost name counts, even beside one that parses, because which name
+// was lost cannot be told: the path built from the rest may be the 8.3 one, or
+// may name a different hard link.
+func fileNameError(e *MFTEntry) error {
+	if _, err := e.FileNames(); err != nil && !errors.Is(err, ErrAttributeNotFound) {
+		return err
+	}
+	return nil
+}
+
 // WalkFiles walks every parsable MFT record and hands the callback the record
 // together with the path it sits at and the parent it names.
 //
@@ -260,7 +288,10 @@ func pathIndexConfig(cfg WalkConfig) WalkConfig {
 //     rather than a fact.
 //   - Records carrying no usable $FILE_NAME — $MFT extension records, and
 //     damaged ones — are still delivered, under [OrphanDir] with a zero parent,
-//     so a walk over a volume reports every record that parses.
+//     so a walk over a volume reports every record that parses. With
+//     StopOnReadError or OnSkip set, a live record one of whose $FILE_NAMEs does
+//     not parse is refused or reported as [SkipCorruptRecord] instead, since
+//     its path would be a guess, and so is not delivered.
 //
 // This costs two passes over the MFT: one to build the parent map, one to
 // deliver. cfg applies to both, ctx cancels both, and delivery ordering and
@@ -279,7 +310,7 @@ func (v *Volume) WalkFiles(ctx context.Context, cfg WalkConfig,
 		ctx = context.Background()
 	}
 
-	idx, err := v.buildPathIndex(ctx, pathIndexConfig(cfg))
+	idx, err := v.buildPathIndex(ctx, cfg)
 	if err != nil {
 		return err
 	}

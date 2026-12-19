@@ -48,7 +48,11 @@ const (
 	SkipUnaddressable SkipReason = "unaddressable"
 	// SkipCorruptRecord: the record was read but does not parse: it is blank
 	// ([ErrMFTEntryBlank]), marked BAAD ([ErrMFTEntryBAAD]), or its signature,
-	// header sizes or attributes are invalid.
+	// header sizes or attributes are invalid. [Volume.WalkFiles] and
+	// [Volume.ReportWithConfig], which file each record under its name, also
+	// report a record one of whose $FILE_NAMEs does not parse, since any path
+	// they gave it would be a guess; err then matches [ErrInvalidAttribute].
+	// [Volume.WalkMFT] reads no names and delivers such a record.
 	SkipCorruptRecord SkipReason = "corrupt-record"
 	// SkipTornRecord: the record's update sequence check failed, which is how a
 	// write interrupted part way through a record looks. err matches
@@ -172,14 +176,17 @@ func (v *Volume) walkMFT(ctx context.Context, cfg WalkConfig, pathOf func(entryN
 // they cannot disagree.
 type mftWalk struct {
 	cfg    WalkConfig
-	bitmap []byte                       // The $MFT $BITMAP; nil unless guaranteed
-	pathOf func(entryNum uint64) string // Path a parsed record is delivered under; nil for none
+	bitmap []byte // The $MFT $BITMAP; nil unless guaranteed
+	// pathOf gives the path a parsed record is delivered under, and is nil for
+	// a walk that delivers no paths. A walk that does needs every record's
+	// names, so it also counts a lost $FILE_NAME as damage.
+	pathOf func(entryNum uint64) string
 	fn     func(entryNum uint64, e *MFTEntry) error
 }
 
 // guaranteed reports whether the walk must account for every live record.
 func (w *mftWalk) guaranteed() bool {
-	return w.cfg.StopOnReadError || w.cfg.OnSkip != nil
+	return w.cfg.guaranteed()
 }
 
 // deliver hands record entryNum to fn, or reports or refuses it instead. entry
@@ -197,9 +204,14 @@ func (w *mftWalk) deliver(entryNum uint64, entry *MFTEntry, err error) error {
 	}
 
 	// A free record that parses, such as a deleted file, is delivered as it
-	// always was, whatever its $ATTRIBUTE_LIST: its extension records may long
-	// since have been reused.
+	// always was, whatever its names or $ATTRIBUTE_LIST: its extension records
+	// may long since have been reused.
 	if w.guaranteed() && mftBitmapBit(w.bitmap, entryNum) {
+		if w.pathOf != nil {
+			if nameErr := fileNameError(entry); nameErr != nil {
+				return w.skip("", entryNum, SkipCorruptRecord, wrapMFTError(entryNum, "parse file name", nameErr))
+			}
+		}
 		if listErr := entry.AttributeListError(); listErr != nil {
 			path := ""
 			if w.pathOf != nil {

@@ -382,6 +382,141 @@ func TestWalkSkipReasons(t *testing.T) {
 	}
 }
 
+// TestPathWalksReportUnparsableNames covers a live record one of whose
+// $FILE_NAMEs does not parse. WalkFiles and ReportWithConfig file each record
+// under its name, so keeping such a record means guessing where it sits: under
+// its 8.3 name when the long one is lost, under OrphanDir when no name is left,
+// or, in a report, nowhere. A caller comparing paths reads that guess as a move,
+// a creation or a deletion. With StopOnReadError or OnSkip those walks report
+// the record as SkipCorruptRecord instead, and file its children under
+// OrphanDir, as for any directory a walk skips. WalkMFT reads no names, so it
+// delivers the record, and default walks keep v0.3.6's guesses.
+func TestPathWalksReportUnparsableNames(t *testing.T) {
+	const (
+		dir      = walkSkipTarget      // a directory whose long name is lost; its 8.3 name parses
+		child    = walkSkipTarget + 1  // a file in that directory
+		nameless = walkSkipTarget + 10 // a file whose only name is lost
+		// cutShort ends a $FILE_NAME inside the 66 fixed bytes every one starts with.
+		cutShort = 40
+	)
+	lostName := func(attrID uint16, name string) []byte {
+		value := buildFileNameAttrValue(MFTEntryRoot, 1, name, NamespaceWin32, 0, 0, FileAttrArchive)
+		return buildResidentAttr(AttrTypeFileName, attrID, value[:cutShort])
+	}
+	records := walkSkipRecordSet(t)
+	records[dir] = testRawMFTRecord(t, 1, MFTFlagInUse|MFTFlagDirectory, 0, testStandardInfoAttr(),
+		lostName(1, "directory"), testFileNameAttr(2, MFTEntryRoot, "DIRECT~1", NamespaceDOS))
+	records[child] = testRawMFTRecord(t, 1, MFTFlagInUse, 0, testStandardInfoAttr(),
+		testFileNameAttr(1, dir, "child", NamespaceWin32))
+	records[nameless] = testRawMFTRecord(t, 1, MFTFlagInUse, 0, testStandardInfoAttr(), lostName(1, "nameless"))
+	image := buildWalkSkipImage(t, records)
+
+	v, err := Open(&faultyReaderAt{data: image})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer v.Close()
+	ctx := context.Background()
+
+	pathWalks := []struct {
+		name string
+		run  func(cfg WalkConfig) (map[uint64]string, error)
+	}{
+		{"WalkFiles", func(cfg WalkConfig) (map[uint64]string, error) {
+			paths := map[uint64]string{}
+			err := v.WalkFiles(ctx, cfg, func(path string, _ uint64, _ uint16, e *MFTEntry) error {
+				paths[uint64(e.RecordNumber)] = path
+				return nil
+			})
+			return paths, err
+		}},
+		{"ReportWithConfig", func(cfg WalkConfig) (map[uint64]string, error) {
+			r, err := v.ReportWithConfig(ctx, cfg)
+			if err != nil {
+				return nil, err
+			}
+			paths := map[uint64]string{}
+			for _, f := range r.Files {
+				paths[f.EntryNumber] = f.Filename
+			}
+			return paths, nil
+		}},
+	}
+	for _, pw := range pathWalks {
+		for _, workers := range []int{WorkersSequential, 4} {
+			t.Run(fmt.Sprintf("%s/workers=%d", pw.name, workers), func(t *testing.T) {
+				base := WalkConfig{Workers: workers, BatchSize: 8}
+
+				// The default walk keeps v0.3.6's guesses.
+				paths, err := pw.run(base)
+				if err != nil {
+					t.Fatalf("default walk: %v", err)
+				}
+				if paths[dir] != "/DIRECT~1" || paths[child] != "/DIRECT~1/child" {
+					t.Fatalf("default walk filed %d at %q and %d at %q, want the 8.3 guesses",
+						dir, paths[dir], child, paths[child])
+				}
+
+				strict := base
+				strict.StopOnReadError = true
+				_, err = pw.run(strict)
+				requireSkipError(t, err, dir, ErrInvalidAttribute)
+				var attrErr *AttributeError
+				if !errors.As(err, &attrErr) || attrErr.Type != AttrTypeFileName {
+					t.Fatalf("error = %v, want it to carry the $FILE_NAME's *AttributeError", err)
+				}
+
+				var skips []skipCall
+				reporting := base
+				reporting.OnSkip = func(path string, entryNum uint64, reason SkipReason, err error) error {
+					skips = append(skips, skipCall{path, entryNum, reason, err})
+					return nil
+				}
+				paths, err = pw.run(reporting)
+				if err != nil {
+					t.Fatalf("OnSkip walk: %v", err)
+				}
+				if len(skips) != 2 {
+					t.Fatalf("OnSkip called %+v, want records %d and %d", skips, dir, nameless)
+				}
+				for i, want := range []uint64{dir, nameless} {
+					call := skips[i]
+					if call.path != "" || call.entryNum != want || call.reason != SkipCorruptRecord {
+						t.Fatalf("OnSkip(%q, %d, %q), want (\"\", %d, %q)",
+							call.path, call.entryNum, call.reason, want, SkipCorruptRecord)
+					}
+					requireSkipError(t, call.err, want, ErrInvalidAttribute)
+				}
+				if _, ok := paths[dir]; ok {
+					t.Errorf("record %d delivered at %q after it was reported", dir, paths[dir])
+				}
+				if _, ok := paths[nameless]; ok {
+					t.Errorf("record %d delivered at %q after it was reported", nameless, paths[nameless])
+				}
+				if paths[child] != orphanPath(child) {
+					t.Errorf("record %d filed at %q, want %q: its directory was skipped", child, paths[child], orphanPath(child))
+				}
+				if want := fmt.Sprintf("/f%d", walkSkipFirstFile); paths[walkSkipFirstFile] != want {
+					t.Errorf("record %d filed at %q, want %q", walkSkipFirstFile, paths[walkSkipFirstFile], want)
+				}
+			})
+		}
+	}
+
+	// WalkMFT reads no names, so the records are whole to it.
+	var walked []uint64
+	err = v.WalkMFT(ctx, WalkConfig{OnSkip: func(path string, entryNum uint64, reason SkipReason, err error) error {
+		t.Errorf("WalkMFT OnSkip(%q, %d, %q, %v), want no calls", path, entryNum, reason, err)
+		return nil
+	}}, func(entryNum uint64, _ *MFTEntry) error {
+		walked = append(walked, entryNum)
+		return nil
+	})
+	if err != nil || !slices.Contains(walked, dir) || !slices.Contains(walked, nameless) {
+		t.Fatalf("WalkMFT = %v delivering %v, want nil delivering records %d and %d", err, walked, dir, nameless)
+	}
+}
+
 // TestWalkReportsUnaddressableRecords covers records the $MFT's run list does
 // not locate: one in a sparse run, and one past the runs that the $MFT still
 // declares (NTFS-W3's tail). Each in-use one is reported; free ones are not.

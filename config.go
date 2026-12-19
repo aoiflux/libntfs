@@ -155,6 +155,12 @@ func (c WalkConfig) normalize(work uint64) WalkConfig {
 	return normalized
 }
 
+// guaranteed reports whether a walk with this configuration must account for
+// every live record, by refusing or reporting one it cannot deliver whole.
+func (c WalkConfig) guaranteed() bool {
+	return c.StopOnReadError || c.OnSkip != nil
+}
+
 // parallel reports whether the configuration calls for a worker pool.
 func (c WalkConfig) parallel() bool {
 	return c.Workers > WorkersSequential

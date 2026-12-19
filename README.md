@@ -562,14 +562,20 @@ behaves as it always has.
 |---|---|---|---|
 | `SkipReadError` (`read-error`) | Its bytes could not be read | `*IOError` | No |
 | `SkipUnaddressable` (`unaddressable`) | The `$MFT` run list does not locate it: a sparse run, or past the runs | `ErrMFTEntryUnaddressable` | No |
-| `SkipCorruptRecord` (`corrupt-record`) | Read but does not parse: blank, BAAD, or a bad signature, header or attribute | `ErrMFTEntryBlank`, `ErrMFTEntryBAAD`, or `ErrInvalidMFTEntry` | No |
+| `SkipCorruptRecord` (`corrupt-record`) | Read but does not parse: blank, BAAD, or a bad signature, header or attribute. `WalkFiles` and reports also use it for a record one of whose `$FILE_NAME`s does not parse | `ErrMFTEntryBlank`, `ErrMFTEntryBAAD`, `ErrInvalidMFTEntry`, or for a name `ErrInvalidAttribute` | No |
 | `SkipTornRecord` (`torn-record`) | Its update sequence check failed, as an interrupted write leaves it | `ErrUpdateSequence` | No |
 | `SkipPartialRecord` (`partial-record`) | Parsed, but its `$ATTRIBUTE_LIST` could not be resolved in full | `ErrIncompleteAttributeList` | Yes, once `OnSkip` returns nil, holding what could be read |
 
 Records before a skip are always delivered. `path` is the path `WalkFiles` or a
 report would have delivered the record under, which only a partial record has;
 for every other reason it is `""`, because NTFS keeps a file's name in its own
-record. A file under a skipped directory is delivered under `/$ORPHAN`. No reason
+record. A file under a skipped directory is delivered under `/$ORPHAN`.
+
+`WalkFiles` and reports file each record under its name, so they also refuse
+or report a live record if any of its `$FILE_NAME`s does not parse. A path
+built from the names that are left would be a guess, such as the 8.3 name, and
+a comparison by path would read that guess as a move. `WalkMFT` reads no
+names, so it delivers such a record. No reason
 covers a record visited twice: a walk visits each record once, and a file's hard
 links are names inside one record. Treat a reason you do not recognise as
 damage, since later releases may add some.
@@ -599,6 +605,14 @@ default:
     // in use; entry.SequenceNum identifies this use of the record
 }
 ```
+
+The guarantee is per record. A record that is delivered is delivered whole, but
+a field the walk derives from it can still be empty. For example, a report
+entry has no timestamps when its `$STANDARD_INFORMATION` does not parse. The
+guarantee covers only the MFT walks above. `ReadDir` reports damage through
+`*PartialDirError`. `EachUSNRecord`, `EachLogRecord` and
+`EachSecurityDescriptor` still pass over a damaged region without reporting it,
+and so does the opt-in `SetMFTParentFallback` scan for `ReadDir`.
 
 ### Reports
 

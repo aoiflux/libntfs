@@ -178,7 +178,7 @@ func (v *Volume) ReportWithConfig(ctx context.Context, cfg WalkConfig) (*NTFSRep
 
 	// Pass 1: name and parent for every valid record, so paths can be
 	// reconstructed without walking ancestors once per file.
-	idx, err := v.buildPathIndex(ctx, pathIndexConfig(cfg))
+	idx, err := v.buildPathIndex(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
