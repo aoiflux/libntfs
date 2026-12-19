@@ -1,6 +1,7 @@
 package libntfs
 
 import (
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -73,31 +74,52 @@ func testFileNameAttr(attrID uint16, parent uint64, name string, namespace uint8
 		buildFileNameAttrValue(parent, 1, name, namespace, 0, 0, FileAttrArchive))
 }
 
+// The hard-linked file: base record 30 and the extension record 31 holding its
+// second and third $FILE_NAME.
+const hardLinkBase, hardLinkExt = 30, 31
+
+// hardLinkedList is the hard-linked file's $ATTRIBUTE_LIST value.
+func hardLinkedList() []byte {
+	return slices.Concat(
+		testAttrListEntry(AttrTypeStandardInfo, "", 0, MakeFileReference(hardLinkBase, 1), 0),
+		testAttrListEntry(AttrTypeFileName, "", 0, MakeFileReference(hardLinkBase, 1), 1),
+		testAttrListEntry(AttrTypeFileName, "", 0, MakeFileReference(hardLinkExt, 1), 0),
+		testAttrListEntry(AttrTypeFileName, "", 0, MakeFileReference(hardLinkExt, 1), 1),
+	)
+}
+
+// hardLinkedBase builds the hard-linked file's base record around listAttr, its
+// $ATTRIBUTE_LIST attribute.
+func hardLinkedBase(t testing.TB, listAttr []byte) []byte {
+	t.Helper()
+	stamp := time.Date(2024, 5, 6, 7, 8, 9, 0, time.UTC)
+	return testRawMFTRecord(t, 1, MFTFlagInUse, 0,
+		buildResidentAttr(AttrTypeStandardInfo, 0, buildStandardInfoAttrValue(
+			stamp, stamp, stamp, stamp, FileAttrArchive, 0)),
+		testFileNameAttr(1, MFTEntryRoot, "one", NamespaceWin32),
+		listAttr,
+	)
+}
+
+// hardLinkedExt builds the extension record holding $FILE_NAMEs "two" and
+// "three".
+func hardLinkedExt(t testing.TB) []byte {
+	t.Helper()
+	return testRawMFTRecord(t, 1, MFTFlagInUse, MakeFileReference(hardLinkBase, 1),
+		testFileNameAttr(0, MFTEntryRoot, "two", NamespaceWin32),
+		testFileNameAttr(1, MFTEntryRoot, "three", NamespacePOSIX),
+	)
+}
+
 // hardLinkedImage builds a file (entry 30) with three hard links whose second
 // and third $FILE_NAME sit in an extension record (entry 31), as Windows lays
 // out a file whose names outgrow its base record.
 func hardLinkedImage(t testing.TB) []byte {
 	t.Helper()
-
-	const base, ext = 30, 31
-	stamp := time.Date(2024, 5, 6, 7, 8, 9, 0, time.UTC)
-	list := slices.Concat(
-		testAttrListEntry(AttrTypeStandardInfo, "", 0, MakeFileReference(base, 1), 0),
-		testAttrListEntry(AttrTypeFileName, "", 0, MakeFileReference(base, 1), 1),
-		testAttrListEntry(AttrTypeFileName, "", 0, MakeFileReference(ext, 1), 0),
-		testAttrListEntry(AttrTypeFileName, "", 0, MakeFileReference(ext, 1), 1),
-	)
-	baseRecord := testRawMFTRecord(t, 1, MFTFlagInUse, 0,
-		buildResidentAttr(AttrTypeStandardInfo, 0, buildStandardInfoAttrValue(
-			stamp, stamp, stamp, stamp, FileAttrArchive, 0)),
-		testFileNameAttr(1, MFTEntryRoot, "one", NamespaceWin32),
-		buildResidentAttr(AttrTypeAttributeList, 2, list),
-	)
-	extRecord := testRawMFTRecord(t, 1, MFTFlagInUse, MakeFileReference(base, 1),
-		testFileNameAttr(0, MFTEntryRoot, "two", NamespaceWin32),
-		testFileNameAttr(1, MFTEntryRoot, "three", NamespacePOSIX),
-	)
-	return buildTestNTFSImageAt(t, map[uint64][]byte{base: baseRecord, ext: extRecord})
+	return buildTestNTFSImageAt(t, map[uint64][]byte{
+		hardLinkBase: hardLinkedBase(t, buildResidentAttr(AttrTypeAttributeList, 2, hardLinkedList())),
+		hardLinkExt:  hardLinkedExt(t),
+	})
 }
 
 // TestAttributeListKeepsEveryExtensionFileName covers NTFS-5: two $FILE_NAMEs
@@ -114,6 +136,14 @@ func TestAttributeListKeepsEveryExtensionFileName(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetMFTEntry: %v", err)
 	}
+	if names, want := entryFileNames(t, entry), []string{"one", "two", "three"}; !slices.Equal(names, want) {
+		t.Fatalf("$FILE_NAMEs = %q, want %q", names, want)
+	}
+}
+
+// entryFileNames returns the names of entry's $FILE_NAMEs, in attribute order.
+func entryFileNames(t *testing.T, entry *MFTEntry) []string {
+	t.Helper()
 	var names []string
 	for _, attr := range entry.FindAllAttributes(AttrTypeFileName) {
 		fn, err := residentFileName(attr)
@@ -122,9 +152,7 @@ func TestAttributeListKeepsEveryExtensionFileName(t *testing.T) {
 		}
 		names = append(names, fn.Name)
 	}
-	if want := []string{"one", "two", "three"}; !slices.Equal(names, want) {
-		t.Fatalf("$FILE_NAMEs = %q, want %q", names, want)
-	}
+	return names
 }
 
 // residentFileName parses a resident $FILE_NAME attribute.
@@ -133,4 +161,184 @@ func residentFileName(attr *Attribute) (*FileName, error) {
 		return nil, ErrInvalidAttribute
 	}
 	return ParseFileName(attr.Resident.Value)
+}
+
+// Up to v0.3.6 the merge was best effort. An extension record that could not
+// be read, an attribute the list named but the record did not hold, and a list
+// that could not be read or parsed were all passed over, and the entry came
+// back as if whole. A caller listing the file's names or mapping its extents
+// worked from part of the file and was not told (NTFS-W4).
+
+// hardLinkListCluster is a cluster the default test image leaves free, where
+// the cases below keep a non-resident $ATTRIBUTE_LIST.
+const hardLinkListCluster = 14
+
+// TestAttributeListErrorReportsIncompleteMerge covers NTFS-W4: every way the
+// merge can come up short is reported on the entry, which still holds what
+// could be read, and strict Open refuses it.
+func TestAttributeListErrorReportsIncompleteMerge(t *testing.T) {
+	const clusterSize = 4096
+	extOffset := mftRecordOffset(defaultTestGeometry, hardLinkExt)
+	listOffset := int64(hardLinkListCluster * clusterSize)
+	listRuns := []DataRun{{StartCluster: hardLinkListCluster, LengthClusters: 1}}
+	listSize := uint64(len(hardLinkedList()))
+
+	// withExt is the hard-linked image with ext in place of record 31.
+	withExt := func(ext []byte) func(t testing.TB) []byte {
+		return func(t testing.TB) []byte {
+			image := hardLinkedImage(t)
+			copy(image[extOffset:], ext)
+			return image
+		}
+	}
+	// withList is the hard-linked image with listAttr as the base record's
+	// $ATTRIBUTE_LIST, and the list's value in the free cluster.
+	withList := func(listAttr []byte) func(t testing.TB) []byte {
+		return func(t testing.TB) []byte {
+			image := buildTestNTFSImageAt(t, map[uint64][]byte{
+				hardLinkBase: hardLinkedBase(t, listAttr),
+				hardLinkExt:  hardLinkedExt(t),
+			})
+			copy(image[listOffset:], hardLinkedList())
+			return image
+		}
+	}
+
+	overlongList := hardLinkedList()
+	WriteUint16LE(overlongList, 4, 0x400) // The first entry claims more than the list holds
+	strayList := slices.Concat(hardLinkedList(),
+		testAttrListEntry(AttrTypeData, "", 0, MakeFileReference(MFTEntryMFT, 1), 3))
+
+	tests := []struct {
+		name  string
+		image func(t testing.TB) []byte
+		bad   [][2]int64 // byte ranges that fail to read
+		names []string   // the $FILE_NAMEs the entry still holds
+		whole bool       // the merge is complete, and nothing is reported
+		cause error      // what the report carries beyond ErrIncompleteAttributeList
+	}{
+		{
+			name:  "healthy resident list",
+			image: hardLinkedImage,
+			names: []string{"one", "two", "three"},
+			whole: true,
+		},
+		{
+			name:  "healthy non-resident list",
+			image: withList(buildNonResidentExtent(t, AttrTypeAttributeList, 2, 0, 0, listRuns, clusterSize, listSize)),
+			names: []string{"one", "two", "three"},
+			whole: true,
+		},
+		{
+			name:  "torn extension record",
+			image: withExt(tornRecord(hardLinkedExt(t))),
+			names: []string{"one"},
+			cause: ErrUpdateSequence,
+		},
+		{
+			name:  "blank extension record",
+			image: withExt(make([]byte, DefaultMFTRecordSize)),
+			names: []string{"one"},
+			cause: ErrMFTEntryBlank,
+		},
+		{
+			name:  "unreadable extension record",
+			image: hardLinkedImage,
+			bad:   [][2]int64{{extOffset, extOffset + DefaultMFTRecordSize}},
+			names: []string{"one"},
+			cause: errUnreadableSector,
+		},
+		{
+			name: "attribute missing from extension record",
+			image: withExt(testRawMFTRecord(t, 1, MFTFlagInUse, MakeFileReference(hardLinkBase, 1),
+				testFileNameAttr(0, MFTEntryRoot, "two", NamespaceWin32))),
+			names: []string{"one", "two"},
+		},
+		{
+			name:  "list entry names the $MFT's record",
+			image: withList(buildResidentAttr(AttrTypeAttributeList, 2, strayList)),
+			names: []string{"one", "two", "three"},
+		},
+		{
+			name:  "list does not parse",
+			image: withList(buildResidentAttr(AttrTypeAttributeList, 2, overlongList)),
+			names: []string{"one"},
+			cause: ErrInvalidAttribute,
+		},
+		{
+			name:  "non-resident list unreadable",
+			image: withList(buildNonResidentExtent(t, AttrTypeAttributeList, 2, 0, 0, listRuns, clusterSize, listSize)),
+			bad:   [][2]int64{{listOffset, listOffset + clusterSize}},
+			names: []string{"one"},
+			cause: errUnreadableSector,
+		},
+		{
+			name:  "non-resident list with no runs",
+			image: withList(buildNonResidentExtent(t, AttrTypeAttributeList, 2, 0, 0, nil, clusterSize, listSize)),
+			names: []string{"one"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			image := tt.image(t)
+
+			v, err := Open(&faultyReaderAt{data: image, bad: tt.bad})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer v.Close()
+
+			entry, err := v.GetMFTEntry(hardLinkBase)
+			if err != nil {
+				t.Fatalf("GetMFTEntry(%d) = %v, want the entry with what could be read", hardLinkBase, err)
+			}
+			if names := entryFileNames(t, entry); !slices.Equal(names, tt.names) {
+				t.Errorf("$FILE_NAMEs = %q, want %q", names, tt.names)
+			}
+
+			listErr := entry.AttributeListError()
+			if tt.whole {
+				if listErr != nil {
+					t.Fatalf("AttributeListError = %v on a whole merge, want nil", listErr)
+				}
+			} else {
+				requireIncompleteAttributeList(t, listErr, hardLinkBase, tt.cause)
+			}
+
+			strict, err := OpenWithOptions(&faultyReaderAt{data: image, bad: tt.bad}, Options{Strict: true})
+			if err != nil {
+				t.Fatalf("strict Open: %v", err)
+			}
+			defer strict.Close()
+
+			_, err = strict.Open(hardLinkBase)
+			var se *StrictError
+			switch {
+			case tt.whole && err != nil:
+				t.Fatalf("strict Open(%d) = %v, want success", hardLinkBase, err)
+			case !tt.whole && (!errors.As(err, &se) || se.Check != "attribute-list" || se.Record != hardLinkBase):
+				t.Fatalf("strict Open(%d) = %v, want a *StrictError with check attribute-list", hardLinkBase, err)
+			case !tt.whole && !errors.Is(err, ErrIncompleteAttributeList):
+				t.Fatalf("strict Open(%d) = %v, want it to match ErrIncompleteAttributeList", hardLinkBase, err)
+			}
+		})
+	}
+}
+
+// requireIncompleteAttributeList checks that err reports an incomplete merge of
+// record base's $ATTRIBUTE_LIST, carrying cause when it is not nil.
+func requireIncompleteAttributeList(t *testing.T, err error, base uint64, cause error) {
+	t.Helper()
+
+	if !errors.Is(err, ErrIncompleteAttributeList) {
+		t.Fatalf("AttributeListError = %v, want one matching ErrIncompleteAttributeList", err)
+	}
+	var me *MFTError
+	if !errors.As(err, &me) || me.Entry != base {
+		t.Fatalf("AttributeListError = %v, want an *MFTError on record %d", err, base)
+	}
+	if cause != nil && !errors.Is(err, cause) {
+		t.Fatalf("AttributeListError = %v, want it to carry %v", err, cause)
+	}
 }

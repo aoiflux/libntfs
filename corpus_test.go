@@ -2,9 +2,12 @@ package libntfs
 
 import (
 	"compress/gzip"
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -674,6 +677,64 @@ func TestCorpusLogTableDumps(t *testing.T) {
 	}
 
 	t.Logf("%d table dumps decoded", dumps)
+}
+
+// TestCorpusStrictWalkIsClean is the check on a real volume that the walk
+// guarantees cost a healthy one nothing. The $MFT run list covers what it
+// declares, a StopOnReadError walk succeeds, OnSkip is never called, and both
+// deliver exactly what the default walk does. The fixtures prove the $MFT
+// $BITMAP rule only on images the tests build; this is where it meets
+// Windows's own layout, such as reserved records the bitmap marks in use.
+func TestCorpusStrictWalkIsClean(t *testing.T) {
+	vol := openCorpus(t)
+
+	if err := vol.MFTDataRunsError(); err != nil {
+		t.Fatalf("MFTDataRunsError on a healthy volume: %v", err)
+	}
+
+	collect := func(cfg WalkConfig) ([]uint64, error) {
+		var nums []uint64
+		err := vol.WalkMFT(context.Background(), cfg, func(n uint64, _ *MFTEntry) error {
+			nums = append(nums, n)
+			return nil
+		})
+		return nums, err
+	}
+
+	plain, err := collect(WalkConfig{Workers: WorkersAuto})
+	if err != nil {
+		t.Fatalf("default walk: %v", err)
+	}
+
+	strict, err := collect(WalkConfig{Workers: WorkersAuto, StopOnReadError: true})
+	if err != nil {
+		t.Fatalf("StopOnReadError walk on a healthy volume: %v", err)
+	}
+	if !slices.Equal(strict, plain) {
+		t.Fatalf("StopOnReadError walk delivered %d records, the default walk %d", len(strict), len(plain))
+	}
+
+	var skips []string
+	reported, err := collect(WalkConfig{Workers: WorkersAuto, OnSkip: func(path string, n uint64, reason SkipReason, err error) error {
+		skips = append(skips, fmt.Sprintf("record %d (%s): %v", n, reason, err))
+		return nil
+	}})
+	if err != nil {
+		t.Fatalf("OnSkip walk: %v", err)
+	}
+	if len(skips) != 0 {
+		t.Fatalf("OnSkip called %d times on a healthy volume:\n%s", len(skips), strings.Join(skips, "\n"))
+	}
+	if !slices.Equal(reported, plain) {
+		t.Fatalf("OnSkip walk delivered %d records, the default walk %d", len(reported), len(plain))
+	}
+
+	if err := vol.WalkFiles(context.Background(), WalkConfig{Workers: WorkersAuto, StopOnReadError: true},
+		func(string, uint64, uint16, *MFTEntry) error { return nil }); err != nil {
+		t.Fatalf("StopOnReadError WalkFiles on a healthy volume: %v", err)
+	}
+
+	t.Logf("%d records walked, none skipped", len(plain))
 }
 
 // TestCorpusReportIsComplete walks the whole volume, which exercises every

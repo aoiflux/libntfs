@@ -2,6 +2,8 @@ package libntfs
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -757,6 +759,161 @@ func FuzzMFTEntryCount(f *testing.F) {
 		// part of the invariant rather than a separate target.
 		if err := vol.EachMFTEntry(func(uint64, *MFTEntry) error { return nil }); err != nil {
 			t.Fatalf("walking %d records failed: %v", count, err)
+		}
+	})
+}
+
+// FuzzWalkMFTStrict damages one record of the walk fixture and holds the walks
+// to their contract. The mutation never touches record 0, which holds the $MFT
+// $BITMAP, so which records are live is known whatever the damage.
+//
+// Whatever the record holds, no walk panics or fails to end, and the three
+// modes agree. A default walk delivers what it always did, and a walk given
+// OnSkip delivers exactly the same records. OnSkip is called once for each live
+// record not delivered whole, never for a free one, in entry order; together
+// with the deliveries it covers every live record. A walk given
+// StopOnReadError returns nil exactly when OnSkip reported nothing, and
+// otherwise fails on the first record OnSkip reported.
+func FuzzWalkMFTStrict(f *testing.F) {
+	healthy := buildWalkSkipImage(f, walkSkipRecordSet(f))
+	partialRecords := walkSkipRecordSet(f)
+	partialRecords[walkSkipTarget] = walkSkipPartialRecord(f, walkSkipTarget)
+	bases := [][]byte{healthy, buildWalkSkipImage(f, partialRecords)}
+
+	// base, record, offset in the record, bytes to XOR there, zero its sector,
+	// walk on a worker pool.
+	f.Add(uint8(0), uint8(walkSkipTarget), uint16(0), []byte{}, false, false)
+	f.Add(uint8(0), uint8(walkSkipTarget), uint16(UpdateSequenceStride-2), []byte{0xFF}, false, true)
+	f.Add(uint8(0), uint8(walkSkipTarget), uint16(0), []byte{0x01}, false, false)
+	f.Add(uint8(0), uint8(walkSkipDeleted), uint16(0), []byte{}, true, false)
+	f.Add(uint8(1), uint8(walkSkipTarget), uint16(0), []byte{}, false, true)
+	f.Add(uint8(0), uint8(walkSkipBlankFree), uint16(0), []byte{'F', 'I', 'L', 'E'}, false, false)
+
+	live := make(map[uint64]bool)
+	for _, n := range walkSkipLive() {
+		live[n] = true
+	}
+
+	f.Fuzz(func(t *testing.T, base, record uint8, offset uint16, xor []byte, zeroSector, parallel bool) {
+		image := slices.Clone(bases[int(base)%len(bases)])
+		entryNum := 1 + uint64(record)%(walkSkipRecords-1)
+		recordStart := mftRecordOffset(walkSkipGeometry, entryNum)
+		at := int(offset) % DefaultMFTRecordSize
+		rec := image[recordStart : recordStart+DefaultMFTRecordSize]
+		for i, b := range xor {
+			if at+i >= len(rec) {
+				break
+			}
+			rec[at+i] ^= b
+		}
+		if zeroSector {
+			sector := at / UpdateSequenceStride * UpdateSequenceStride
+			clear(rec[sector : sector+UpdateSequenceStride])
+		}
+
+		v, err := Open(&mockReaderAt{data: image})
+		if err != nil {
+			t.Fatalf("Open with record %d damaged: %v", entryNum, err)
+		}
+		defer v.Close()
+
+		var cfg WalkConfig
+		if parallel {
+			cfg.Workers, cfg.BatchSize = 4, 8
+		}
+		walk := func(cfg WalkConfig, onSkip func(uint64, SkipReason, error) error) ([]uint64, []*MFTEntry, error) {
+			var nums []uint64
+			var entries []*MFTEntry
+			if onSkip != nil {
+				cfg.OnSkip = func(_ string, n uint64, reason SkipReason, err error) error { return onSkip(n, reason, err) }
+			}
+			err := v.WalkMFT(context.Background(), cfg, func(n uint64, e *MFTEntry) error {
+				nums = append(nums, n)
+				entries = append(entries, e)
+				return nil
+			})
+			return nums, entries, err
+		}
+
+		plain, _, err := walk(cfg, nil)
+		if err != nil {
+			t.Fatalf("default walk: %v", err)
+		}
+
+		// OnSkip: record what was reported and check the order as it happens.
+		type event struct {
+			entryNum uint64
+			skip     bool
+			reason   SkipReason
+		}
+		var events []event
+		var skips []uint64
+		delivered, entries, err := walk(cfg, func(n uint64, reason SkipReason, err error) error {
+			var me *MFTError
+			if !errors.As(err, &me) || me.Entry != n {
+				t.Fatalf("OnSkip(%d, %q) error %v does not name the record", n, reason, err)
+			}
+			events = append(events, event{n, true, reason})
+			skips = append(skips, n)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("OnSkip walk: %v", err)
+		}
+		if !slices.Equal(delivered, plain) {
+			t.Fatalf("OnSkip walk delivered %v, default walk %v", delivered, plain)
+		}
+		for _, n := range skips {
+			if !live[n] {
+				t.Fatalf("OnSkip reported record %d, which the $MFT $BITMAP marks free", n)
+			}
+		}
+		if !slices.IsSorted(skips) || len(slices.Compact(slices.Clone(skips))) != len(skips) {
+			t.Fatalf("OnSkip reported %v, want each record once in entry order", skips)
+		}
+
+		// Every live record is delivered or reported, and a record reported
+		// partial is the only one also delivered, with its merge unfinished.
+		reported := make(map[uint64]SkipReason)
+		for _, e := range events {
+			reported[e.entryNum] = e.reason
+		}
+		seen := make(map[uint64]bool)
+		for i, n := range delivered {
+			seen[n] = true
+			reason, wasReported := reported[n]
+			listErr := entries[i].AttributeListError()
+			switch {
+			case wasReported && reason != SkipPartialRecord:
+				t.Fatalf("record %d was reported %q and still delivered", n, reason)
+			case live[n] && (listErr != nil) != (reason == SkipPartialRecord):
+				t.Fatalf("live record %d delivered with AttributeListError %v but reported %q", n, listErr, reason)
+			}
+		}
+		for n := range live {
+			if _, ok := reported[n]; !ok && !seen[n] {
+				t.Fatalf("live record %d was neither delivered nor reported", n)
+			}
+		}
+
+		strict, strictEntries, err := walk(WalkConfig{StopOnReadError: true, Workers: cfg.Workers, BatchSize: cfg.BatchSize}, nil)
+		if len(skips) == 0 {
+			if err != nil || !slices.Equal(strict, plain) {
+				t.Fatalf("StopOnReadError walk = %v delivering %v; OnSkip reported nothing, so want nil delivering %v", err, strict, plain)
+			}
+			for i, n := range strict {
+				if live[n] && strictEntries[i].AttributeListError() != nil {
+					t.Fatalf("StopOnReadError delivered live record %d with its $ATTRIBUTE_LIST unresolved", n)
+				}
+			}
+			return
+		}
+		var me *MFTError
+		if !errors.As(err, &me) || me.Entry != skips[0] {
+			t.Fatalf("StopOnReadError walk = %v, want it to fail on record %d, the first OnSkip reported", err, skips[0])
+		}
+		if len(strict) > len(plain) || !slices.Equal(strict, plain[:len(strict)]) || (len(strict) > 0 && strict[len(strict)-1] >= skips[0]) {
+			t.Fatalf("StopOnReadError walk delivered %v before failing on %d, want a prefix of %v before it", strict, skips[0], plain)
 		}
 	})
 }

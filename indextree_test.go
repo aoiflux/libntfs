@@ -305,6 +305,62 @@ func TestReadDirReadsAllocatedIndexBlocksLive(t *testing.T) {
 	}
 }
 
+// TestReadDirCountsReachableBlockWithoutMagic covers NTFS-W5: the root points
+// at block 0 and $BITMAP:$I30 marks it in use, but the block reads back as
+// zeros. Up to v0.3.6 a block with no INDX magic was always taken for one the
+// directory had not filled yet, so its names were lost and ReadDir returned
+// nil, the listing looking whole.
+func TestReadDirCountsReachableBlockWithoutMagic(t *testing.T) {
+	const (
+		dirEntry  = 5
+		blockSize = 4096
+		cluster   = 8
+	)
+
+	root := testIndexRoot(AttrTypeFileName, CollationFileName, blockSize, true,
+		testIndexEnd(0),
+	)
+	dir := testDirRecord(t, "dir",
+		buildNamedResidentAttr(AttrTypeIndexRoot, 2, "$I30", root),
+		testNamedIndexAllocationAttr(t, 3, "$I30", cluster, 1, blockSize),
+		testBitmapAttr(4, "$I30", 0x01),
+	)
+
+	entries, err := readDirOf(t, testImageWithBlocks(t, map[uint64][]byte{dirEntry: dir}, nil), dirEntry)
+	if !isPartialDirError(err) {
+		t.Fatalf("ReadDir = %v with %d entries, want a *PartialDirError", err, len(entries))
+	}
+}
+
+// TestReadDirIgnoresUnfilledBlockWithoutMagic is the companion: a block the
+// tree does not reach and $BITMAP marks free is one the directory has not
+// filled, so its missing magic is not a loss.
+func TestReadDirIgnoresUnfilledBlockWithoutMagic(t *testing.T) {
+	const (
+		dirEntry  = 5
+		blockSize = 4096
+		cluster   = 8
+	)
+
+	root := testIndexRoot(AttrTypeFileName, CollationFileName, blockSize, false,
+		testIndexEntry(30, 1, testFileNameKey(dirEntry, "keep.txt", FileAttrArchive), noSubNode),
+		testIndexEnd(noSubNode),
+	)
+	dir := testDirRecord(t, "dir",
+		buildNamedResidentAttr(AttrTypeIndexRoot, 2, "$I30", root),
+		testNamedIndexAllocationAttr(t, 3, "$I30", cluster, 1, blockSize),
+		testBitmapAttr(4, "$I30", 0x00),
+	)
+
+	entries, err := readDirOf(t, testImageWithBlocks(t, map[uint64][]byte{dirEntry: dir}, nil), dirEntry)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name != "keep.txt" || entries[0].Deleted {
+		t.Fatalf("entries = %+v, want keep.txt alone and live", entries)
+	}
+}
+
 // orphanBlockParts is goodStrictParts with a third block that the bitmap
 // marks in use but no entry of the tree points at: what NTFS can leave behind
 // after merging two nodes.

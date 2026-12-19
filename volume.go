@@ -6,6 +6,7 @@ import (
 	"io"
 	"io/fs"
 	"math/bits"
+	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -37,6 +38,11 @@ type Volume struct {
 	// MFTDataRunsError is how a caller learns the run list was bad.
 	mftRunsErr error
 
+	// mftDeclared is the number of records the $MFT's $DATA declares in use,
+	// capped at what the volume could hold. It can exceed the record count
+	// when the run list comes up short, and is set once during Open.
+	mftDeclared uint64
+
 	// Caching and synchronization
 	mu         sync.RWMutex         // Protects the entire volume
 	mftCache   map[uint64]*MFTEntry // Cached MFT entries
@@ -64,6 +70,11 @@ type Volume struct {
 	upcaseMu   sync.Mutex // Protects upcase state
 	upcaseInit bool       // True when upcase has been loaded
 	upcaseErr  error      // Sticky error from the $UpCase load
+
+	mftBitmapBits []byte     // The $MFT's own $BITMAP, loaded on first use
+	mftBitmapMu   sync.Mutex // Protects the $MFT bitmap state
+	mftBitmapInit bool       // True when the $MFT bitmap has been loaded
+	mftBitmapErr  error      // Sticky error from the $MFT bitmap load
 
 	// changeJournal caches whether $UsnJrnl is present and carrying records on
 	// this volume, since answering costs a directory read of $Extend and
@@ -164,11 +175,15 @@ type Options struct {
 	//     reference, it holds a $FILE_NAME with the entry's parent and name, and
 	//     its directory flag, its $I30 index and the entry's directory attribute
 	//     agree.
-	//   - [Volume.Open] checks that the runs of every non-resident $DATA cover
-	//     exactly its allocated size, and that its real size fits inside it.
+	//   - [Volume.Open] checks that the record's $ATTRIBUTE_LIST was merged in
+	//     full (check "attribute-list"; see [MFTEntry.AttributeListError]), and
+	//     that the runs of every non-resident $DATA cover exactly its allocated
+	//     size, and that its real size fits inside it.
 	//   - [OpenWithOptions] checks that the $MFT's own run list lies inside the
-	//     volume (check "mft-runs"), where the tolerant reader opens the volume
-	//     and reports [Volume.MFTDataRunsError].
+	//     volume (check "mft-runs") and, with any part held in $MFT extension
+	//     records merged in, maps the whole size the $MFT declares (check
+	//     "mft-coverage"), where the tolerant reader opens the volume and
+	//     reports [Volume.MFTDataRunsError].
 	//   - Reading a compressed stream, and [File.ReadSupport] and
 	//     [File.Streams] describing one, require the compression unit
 	//     [StandardCompressionUnit] (check "compression-unit"), as the Linux
@@ -547,46 +562,101 @@ func decodeSectorsPerCluster(b uint8) (uint32, bool) {
 	return 1 << shift, true
 }
 
-// initializeMFT reads the $MFT entry and extracts its data runs.
+// initializeMFT reads the $MFT's own record and, from it, where the rest of the
+// table lies.
 func (v *Volume) initializeMFT() error {
-	// Read the first MFT entry (entry 0 = $MFT itself)
-	// The $MFT entry describes where the MFT is located on disk
-	mftOffset := v.clusterToVolumeOffset(v.mftCluster)
-
-	mftEntry, err := v.readMFTEntryAt(0, mftOffset)
+	mftEntry, err := v.readMFTEntryAt(MFTEntryMFT, v.clusterToVolumeOffset(v.mftCluster))
 	if err != nil {
 		return fmt.Errorf("failed to read $MFT entry: %w", err)
 	}
 
-	// Resolve $ATTRIBUTE_LIST so that fragmented $MFT DATA runs stored in
-	// extension records (common on large volumes) are merged in VCN order.
-	_ = v.resolveAttributeList(mftEntry, 0)
-
-	// Find the non-resident primary $DATA attribute which contains the MFT data runs.
-	// Prefer unnamed stream to avoid selecting alternate data streams first.
-	dataAttr := mftEntry.FindPrimaryNonResidentDataAttribute()
-	if dataAttr == nil {
-		return fmt.Errorf("$MFT entry missing $DATA attribute")
+	data, err := mftDataAttribute(mftEntry)
+	if err != nil {
+		return err
 	}
 
-	if dataAttr.NonResident == nil {
-		return fmt.Errorf("$MFT $DATA attribute must be non-resident")
-	}
+	// On a large or aged volume the $MFT's $DATA run list continues in
+	// extension records, and only the $MFT itself says where those are. So the
+	// base record's runs go live first: they map the extent Windows keeps those
+	// records in, and only through them can the $ATTRIBUTE_LIST be resolved.
+	// The clone matters because the merge appends to the base record's run
+	// list, which must not write through to the one in use.
+	v.mftDataRuns = slices.Clone(data.NonResident.DataRuns)
+	v.rebuildMFTRunIndex()
 
-	// Store the data runs for future MFT entry lookups
-	v.mftDataRuns = dataAttr.NonResident.DataRuns
+	listErr := v.resolveAttributeList(mftEntry, MFTEntryMFT)
+	if data, err = mftDataAttribute(mftEntry); err != nil {
+		return err
+	}
+	v.mftDataRuns = slices.Clone(data.NonResident.DataRuns)
 	v.rebuildMFTRunIndex()
 
 	// The run list is what sizes every MFT walk, so check it against the volume
-	// before anything trusts it. A volume that fails stays open and readable
-	// with a capped record count, since reading damaged volumes is the point;
-	// strict mode refuses it instead.
-	v.mftRunsErr = v.validateMFTRuns(v.mftDataRuns)
-	if v.strict && v.mftRunsErr != nil {
-		return &StrictError{Record: MFTEntryMFT, VCN: -1, Check: "mft-runs", Err: v.mftRunsErr}
+	// and against the size the $MFT declares before anything trusts it. A
+	// volume that fails stays open and readable with a capped record count,
+	// since reading damaged volumes is the point; strict mode refuses it
+	// instead.
+	boundsErr := v.validateMFTRuns(v.mftDataRuns)
+	declared, coverageErr := v.mftRunCoverage(data.NonResident)
+	v.mftDeclared = min(declared, v.mftRecordCeiling())
+
+	v.mftRunsErr = boundsErr
+	if coverageErr != nil {
+		// An extension record that could not be read is the usual reason a
+		// merged run list comes up short, so it travels with the shortfall.
+		coverageErr = errors.Join(coverageErr, listErr)
+		v.mftRunsErr = errors.Join(boundsErr, coverageErr)
+	}
+
+	if v.strict {
+		if boundsErr != nil {
+			return &StrictError{Record: MFTEntryMFT, VCN: -1, Check: "mft-runs", Err: boundsErr}
+		}
+		if coverageErr != nil {
+			return &StrictError{Record: MFTEntryMFT, VCN: -1, Check: "mft-coverage", Err: coverageErr}
+		}
 	}
 
 	return nil
+}
+
+// mftDataAttribute finds the $MFT's own non-resident $DATA, preferring the
+// unnamed stream over an alternate one.
+func mftDataAttribute(mftEntry *MFTEntry) (*Attribute, error) {
+	data := mftEntry.FindPrimaryNonResidentDataAttribute()
+	if data == nil {
+		return nil, fmt.Errorf("$MFT entry missing $DATA attribute")
+	}
+	if data.NonResident == nil {
+		return nil, fmt.Errorf("$MFT $DATA attribute must be non-resident")
+	}
+	return data, nil
+}
+
+// mftRunCoverage measures the merged $MFT run list against the size its $DATA
+// declares, and returns the records that size declares in use.
+//
+// NTFS sizes a run list to the allocation exactly, so a shorter one leaves
+// records that no read can reach: a run list cut short on disk, or an extension
+// record holding later runs that could not be read. Without this check those
+// records were simply never visited, and nothing said so. A run list whose
+// arithmetic overflows is left to validateMFTRuns, which reports it.
+func (v *Volume) mftRunCoverage(data *NonResidentAttribute) (uint64, error) {
+	recordSize := uint64(v.mftRecordSize)
+	declared := data.RealSize / recordSize
+
+	runBytes, ok := runListBytes(v.mftDataRuns, v.bytesPerCluster)
+	if !ok || runBytes >= max(data.AllocatedSize, data.RealSize) {
+		return declared, nil
+	}
+
+	return declared, &MFTRunCoverageError{
+		RunBytes:       runBytes,
+		AllocatedBytes: data.AllocatedSize,
+		DataBytes:      data.RealSize,
+		Addressable:    runBytes / recordSize,
+		Declared:       declared,
+	}
 }
 
 // validateMFTRuns checks the $MFT's own $DATA run list against the volume: no

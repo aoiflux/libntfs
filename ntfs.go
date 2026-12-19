@@ -109,9 +109,11 @@
 // tree, which is the direction [Volume.OpenPath] cannot go and the one a report
 // needs. [Volume.WalkFiles] walks the whole MFT handing the callback each
 // record together with its path and the parent it names. [Volume.WalkMFT] and
-// [Volume.EachMFTEntry] are the same walk without paths. [Volume.Report] and
-// [Volume.ReportContext] produce a JSON-ready listing of the volume, identity
-// and timestamps included.
+// [Volume.EachMFTEntry] are the same walk without paths. [Volume.Report],
+// [Volume.ReportContext] and [Volume.ReportWithConfig] produce a JSON-ready
+// listing of the volume, identity and timestamps included. A walk given
+// [WalkConfig].StopOnReadError or OnSkip accounts for every live record: it
+// refuses, or reports with a [SkipReason], each one it cannot deliver whole.
 //
 // Streams — [File.Streams] lists a file's $DATA streams and [File.OpenStream]
 // opens one by name, returning a [File] so the whole read API works on alternate
@@ -124,8 +126,12 @@
 // The MFT — [Volume.GetMFTEntry], [Volume.EachMFTEntry], [Volume.MFTEntryCount],
 // and [ParseMFTRecord] for a standalone $MFT extracted with KAPE or FTK Imager.
 // [Volume.MFTDataRunsError] reports a $MFT run list that does not lie inside
-// the volume; MFTEntryCount never exceeds what the volume could hold.
-// [MFTEntry.FileNames] returns every hard link's $FILE_NAME.
+// the volume or maps less than the $MFT declares; MFTEntryCount never exceeds
+// what the volume could hold. [Volume.MFTRecordInUse] answers from the $MFT's
+// own $BITMAP whether a record is in use, which tells a lost record from a free
+// one. [MFTEntry.FileNames] returns every hard link's $FILE_NAME, and
+// [MFTEntry.AttributeListError] reports an entry whose $ATTRIBUTE_LIST could not
+// be merged in full.
 //
 // Indexes — [File.ReadIndexRoot], [File.ReadIndexBlock], [File.IndexBitmap]
 // and [File.WalkIndex] read any index B-tree node by node: $I30 directories and
@@ -165,8 +171,9 @@
 //
 // A [Volume] is safe for concurrent use. Its geometry is written once during
 // [Open] and read-only afterwards; the MFT cache, the security descriptor map,
-// the parent-link map and the $UpCase table are each guarded by their own lock,
-// so contention on one does not block the others.
+// the parent-link map, the $UpCase table and the $MFT bitmap are each guarded
+// by their own lock, so contention on one does not block the others. What a
+// walk skips is reported to that walk alone and never kept on the volume.
 //
 // A [File] carries its own read offset, so each goroutine should open its own
 // rather than sharing one. Opening is cheap: the MFT record behind it is cached
@@ -216,7 +223,9 @@
 // treated as fatal wherever a partial result is still useful: a corrupt region
 // of the change journal does not hide the records after it, a torn restart page
 // falls back to its second copy, and a walk over the MFT reports the records
-// that parse rather than stopping at the first that does not.
+// that parse rather than stopping at the first that does not. Skipped is not
+// hidden: a directory listing that lost names returns a [PartialDirError], and
+// an MFT walk given [WalkConfig].OnSkip names every live record it passed over.
 //
 // Where a structure cannot be validated, this library prefers reporting nothing
 // to reporting something plausible. Recovering a deleted name from index slack
@@ -227,7 +236,8 @@
 // such as a tool checking images it generated — sets Options.Strict. Damage
 // the default reader reads past then fails the call with a [*StrictError]
 // naming the record, index and VCN; [Volume.VerifyReparseIndex] applies the
-// same discipline to $Extend\$Reparse.
+// same discipline to $Extend\$Reparse. Walks are configured per call instead:
+// [WalkConfig].StopOnReadError makes one fail rather than step over a record.
 package libntfs
 
 // Version is the libntfs release this build was cut from.
@@ -235,7 +245,7 @@ package libntfs
 // It is maintained by hand and is only as accurate as the last person to bump
 // it; nothing here can check it against the git tag. It is recorded on
 // [NTFSReport] so a document can say what produced it.
-const Version = "v0.3.6"
+const Version = "v0.4.0"
 
 // ReportSchemaVersion is the schema [NTFSReport] documents are written against,
 // and the value of their SchemaVersion field.

@@ -32,12 +32,20 @@ go build
      `OpenReadOnly` wraps the reader so it cannot be asserted back to one
 
 2. **MFT** (`mft.go`)
-   - Parses MFT entries
+   - Parses MFT entries; every failure is an `*MFTError` naming the record and
+     matching a sentinel (`ErrMFTEntryBlank`, `ErrMFTEntryBAAD`,
+     `ErrMFTEntryUnaddressable`, `ErrUpdateSequence`) or carrying the `*IOError`
    - Handles update sequence arrays (fixups); `ApplyFixup` and `ProtectFixup`
      are the exported codec
-   - Merges `$ATTRIBUTE_LIST` extension records, matching by attribute ID
+   - Merges `$ATTRIBUTE_LIST` extension records, matching by attribute ID, and
+     keeps every part it could not merge on the entry (`AttributeListError`)
    - Implements data run resolution
    - Provides MFT entry caching
+   - `volume.go` bootstraps the `$MFT` in two steps: the base record's runs
+     first, then its `$ATTRIBUTE_LIST` read through them, then the coverage
+     check against the declared size
+   - `mftbitmap.go` loads the `$MFT`'s own `$BITMAP` on first use; it is the
+     only authority on whether a record is live
 
 3. **Attributes** (`attributes.go`)
    - Parses resident and non-resident attributes
@@ -58,10 +66,15 @@ go build
    - UTF-16 string conversion
    - FILETIME conversion over the full range (`FiletimeToTime`, `TimeToFiletime`)
 
-6. **Paths** (`path.go`)
+6. **Paths and walks** (`path.go`, `walk.go`)
    - Reconstructs a path from an MFT record by following parent references
    - Builds the whole-volume parent index shared by `WalkFiles` and `Report`
    - Owns the `/$ORPHAN` fallback, the cycle check, and the depth bound
+   - Every MFT walk delivers through one `mftWalk.deliver`, sequential and
+     parallel alike: it passes over a failed record, or with
+     `StopOnReadError`/`OnSkip` classifies a live one into a `SkipReason` and
+     refuses or reports it. A new walk should go through `walkMFT`, not loop
+     over `GetMFTEntry` itself
 
 7. **Indexes** (`index.go`)
    - Reads any index B-tree node by node: `ReadIndexRoot`, `ReadIndexBlock`,
@@ -75,8 +88,11 @@ go build
 9. **Strict mode** (`strict.go`)
    - Checks run only when `Options.Strict` is set, plus `VerifyReparseIndex`
    - Every failure is a `*StrictError` naming record, index and VCN, including
-     the `$MFT` run-list check in `volume.go` and the compression-unit check in
+     the `$MFT` run-list and coverage checks in `volume.go`, the
+     attribute-list check in `file.go` and the compression-unit check in
      `compression.go`
+   - Walks are not configured by `Options.Strict`; they take
+     `WalkConfig.StopOnReadError` per call
 
 10. **Compression** (`compression.go`, `wof.go`)
    - LZNT1 decoding per compression unit; the unit field is a log2 shift,

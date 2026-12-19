@@ -91,17 +91,42 @@ type WalkConfig struct {
 	// Larger batches cut coordination overhead but coarsen cancellation and hold
 	// more parsed records in flight.
 	BatchSize int
+
+	// StopOnReadError makes the walk fail at the first live MFT record it
+	// cannot deliver whole, returning the error that stopped it: an [*MFTError]
+	// naming the record, which matches the sentinel for the [SkipReason] OnSkip
+	// would have been given. Records before it have already been delivered.
+	//
+	// Live means the $MFT's own $BITMAP marks the record in use (see
+	// [Volume.MFTRecordInUse]); a free record that does not parse is free
+	// space, not an omission, and a free record that does parse, such as a
+	// deleted file, is delivered as usual. Setting this or OnSkip costs one read
+	// of the $MFT $BITMAP per volume, and a walk that cannot read it fails before
+	// delivering anything, with an error matching [ErrInvalidMFTBitmap].
+	StopOnReadError bool
+
+	// OnSkip is called once for every live MFT record the walk could not
+	// deliver whole, with the reason and the error that caused it, which is an
+	// [*MFTError] naming the record. A nil return continues the walk; an error
+	// stops it and is returned unchanged.
+	//
+	// path is the path the walk would have delivered the record under when it
+	// knows one, which is only for a [SkipPartialRecord] in [Volume.WalkFiles]
+	// and [Volume.ReportWithConfig]; it is "" otherwise, because NTFS keeps a
+	// file's name in its own record. OnSkip is called from the goroutine that
+	// calls the walk's callback, in entry order, never concurrently with it, and
+	// is not called at all when StopOnReadError is set. With neither set, a walk
+	// passes over such records silently, as it always has.
+	OnSkip func(path string, entryNum uint64, reason SkipReason, err error) error
 }
 
 // normalize returns the configuration with defaults applied and every value
 // clamped into range, so the walk itself never has to reason about a zero or a
 // nonsensical field.
 func (c WalkConfig) normalize(work uint64) WalkConfig {
-	normalized := WalkConfig{
-		Workers:    c.Workers,
-		QueueDepth: c.QueueDepth,
-		BatchSize:  c.BatchSize,
-	}
+	// Starting from the caller's value carries every field normalize has no
+	// opinion on, so a new one cannot be dropped by forgetting to copy it.
+	normalized := c
 
 	switch {
 	case normalized.Workers == 0:

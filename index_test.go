@@ -3,6 +3,7 @@ package libntfs
 import (
 	"bytes"
 	"errors"
+	"maps"
 	"slices"
 	"testing"
 	"time"
@@ -290,7 +291,10 @@ func (p *reparseParts) image(t testing.TB) []byte {
 	for n, r := range p.records {
 		records[n] = r
 	}
-	return buildTestNTFSImageAt(t, records)
+	// VerifyReparseIndex walks the MFT accounting for every live record, which
+	// takes the $MFT $BITMAP every real volume has.
+	live := append([]uint64{MFTEntryMFT}, slices.Sorted(maps.Keys(records))...)
+	return buildTestNTFSImageGeometryMFT(t, defaultTestGeometry, records, mftBitmapAttr(3, live...))
 }
 
 func TestVerifyReparseIndex(t *testing.T) {
@@ -329,6 +333,33 @@ func TestVerifyReparseIndex(t *testing.T) {
 				t.Fatalf("VerifyReparseIndex = %v, want check %q", err, tc.check)
 			}
 		})
+	}
+}
+
+// TestVerifyReparseIndexRefusesUnreadableRecord covers NTFS-W6: a live record
+// carrying a reparse point is torn, and $R does not list it. Up to v0.3.6 the
+// MFT walk passed over the torn record, so VerifyReparseIndex never saw the
+// reparse point $R was missing and returned nil, "the index is exact".
+func TestVerifyReparseIndexRefusesUnreadableRecord(t *testing.T) {
+	const hidden = 43
+
+	symlink, err := EncodeSymlinkReparse(`\??\C:\elsewhere`, `C:\elsewhere`, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts := goodReparseParts(t)
+	parts.records[hidden] = tornRecord(buildTestMFTRecord(t, testRecordOpts{
+		flags: MFTFlagInUse, sequenceNum: 1, name: "hidden", namespace: NamespaceWin32, parentRef: MFTEntryRoot,
+		extraAttrs: [][]byte{buildResidentAttr(AttrTypeReparsePoint, 2, symlink)},
+	}))
+
+	err = openTestVolume(t, parts.image(t), Options{}).VerifyReparseIndex()
+	var se *StrictError
+	if !errors.As(err, &se) || se.Check != "mft-walk" || se.Record != hidden {
+		t.Fatalf("VerifyReparseIndex = %v, want a *StrictError with check mft-walk on record %d", err, hidden)
+	}
+	if !errors.Is(err, ErrUpdateSequence) {
+		t.Fatalf("VerifyReparseIndex = %v, want it to carry the torn record's ErrUpdateSequence", err)
 	}
 }
 

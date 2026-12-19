@@ -16,6 +16,37 @@ var (
 	// ErrInvalidMFTEntry indicates an MFT entry is invalid or corrupted.
 	ErrInvalidMFTEntry = errors.New("invalid or corrupted MFT entry")
 
+	// ErrMFTEntryBlank indicates an MFT record whose signature is zero: a record
+	// never written, or a region of the image that reads back as zeros. Only the
+	// $MFT $BITMAP can say which; see [Volume.MFTRecordInUse]. It wraps
+	// ErrInvalidMFTEntry.
+	ErrMFTEntryBlank = fmt.Errorf("%w: entry not allocated", ErrInvalidMFTEntry)
+
+	// ErrMFTEntryBAAD indicates an MFT record carrying the BAAD signature, which
+	// NTFS writes over a record whose multi-sector transfer failed. It wraps
+	// ErrInvalidMFTEntry.
+	ErrMFTEntryBAAD = fmt.Errorf("%w: entry marked as bad (BAAD)", ErrInvalidMFTEntry)
+
+	// ErrMFTEntryUnaddressable indicates an MFT record number the $MFT's own run
+	// list does not locate: it falls in a sparse run, or past the last run, so
+	// nothing was read. It wraps ErrInvalidMFTEntry.
+	ErrMFTEntryUnaddressable = fmt.Errorf("%w: record is not located by the $MFT run list", ErrInvalidMFTEntry)
+
+	// ErrIncompleteAttributeList indicates a record's $ATTRIBUTE_LIST could not
+	// be resolved in full: the list itself, or an extension record it names,
+	// could not be read, or an attribute it names was not found there. The
+	// record still parses, holding what could be read; see
+	// [MFTEntry.AttributeListError].
+	ErrIncompleteAttributeList = errors.New("$ATTRIBUTE_LIST could not be resolved in full")
+
+	// ErrInvalidMFTBitmap indicates the $MFT's own $BITMAP, which says which
+	// records are in use, is missing, unreadable, does not cover the records
+	// the $MFT declares, or does not mark the $MFT's own record in use. Without
+	// it a lost record cannot be told from a free one, so
+	// [Volume.MFTRecordInUse] and every walk given WalkConfig.StopOnReadError
+	// or OnSkip fail with it rather than guess.
+	ErrInvalidMFTBitmap = errors.New("$MFT $BITMAP is unusable")
+
 	// ErrInvalidAttribute indicates an attribute is malformed.
 	ErrInvalidAttribute = errors.New("invalid or malformed attribute")
 
@@ -47,14 +78,16 @@ var (
 	// ErrInvalidDataRun indicates a data run is malformed.
 	ErrInvalidDataRun = errors.New("invalid or malformed data run")
 
-	// ErrInvalidMFTRuns indicates the $MFT's own $DATA run list does not
-	// describe a region inside the volume: a run reaches past the last cluster,
-	// or the run lengths total more clusters than the volume has.
+	// ErrInvalidMFTRuns indicates the $MFT's own $DATA run list cannot be
+	// trusted to locate every record: a run reaches past the last cluster, the
+	// run lengths total more clusters than the volume has, or the runs map less
+	// than the $MFT declares ([*MFTRunCoverageError]).
 	//
 	// The default, tolerant reader opens such a volume, reports this from
 	// [Volume.MFTDataRunsError], and never counts more records than volume
-	// bytes over record size, so a damaged volume stays readable. Options.Strict refuses to open it instead, with a
-	// [*StrictError] (check "mft-runs", record 0) wrapping this.
+	// bytes over record size, so a damaged volume stays readable.
+	// Options.Strict refuses to open it instead, with a [*StrictError] (check
+	// "mft-runs" or "mft-coverage", record 0) wrapping this.
 	//
 	// It wraps ErrInvalidDataRun, so a caller already matching that keeps
 	// matching.
@@ -209,6 +242,41 @@ func (e *StrictError) Unwrap() error {
 // StrictError without callers having to know the detail error.
 func (e *StrictError) Is(target error) bool {
 	return target == ErrStrictViolation
+}
+
+// MFTRunCoverageError reports that the $MFT's own $DATA run list, after its
+// $ATTRIBUTE_LIST is merged, does not map the allocation the attribute
+// declares. [Volume.MFTDataRunsError] returns it.
+//
+// Records from Addressable up to Declared lie past the runs: no read can reach
+// them, so [Volume.GetMFTEntry] fails for them with ErrMFTEntryUnaddressable,
+// and a walk given WalkConfig.StopOnReadError or WalkConfig.OnSkip reports the
+// ones the $MFT $BITMAP marks in use as SkipUnaddressable. The range is empty
+// when the runs reach every record in use but not the whole allocation.
+//
+// It matches ErrInvalidMFTRuns. Options.Strict refuses such a volume at open
+// with a [*StrictError] (check "mft-coverage") wrapping it.
+type MFTRunCoverageError struct {
+	RunBytes       uint64 // Bytes the merged run list maps
+	AllocatedBytes uint64 // Allocated size the $MFT's $DATA declares
+	DataBytes      uint64 // Data size the $MFT's $DATA declares: the records in use
+	Addressable    uint64 // Records the run list maps: RunBytes over the record size
+	Declared       uint64 // Records the $MFT declares: DataBytes over the record size
+}
+
+func (e *MFTRunCoverageError) Error() string {
+	msg := fmt.Sprintf("%v: runs map %d bytes of the %d the $MFT allocates (%d in use)",
+		ErrInvalidMFTRuns, e.RunBytes, e.AllocatedBytes, e.DataBytes)
+	if e.Addressable < e.Declared {
+		msg += fmt.Sprintf("; records %d to %d cannot be read", e.Addressable, e.Declared-1)
+	}
+	return msg
+}
+
+// Unwrap returns ErrInvalidMFTRuns, so a caller matching that or
+// ErrInvalidDataRun keeps matching.
+func (e *MFTRunCoverageError) Unwrap() error {
+	return ErrInvalidMFTRuns
 }
 
 // PartialDirError reports that a directory listing is incomplete.

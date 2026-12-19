@@ -290,47 +290,49 @@ func (v *Volume) maxMFTEntries() uint64 {
 		return 0
 	}
 
-	// Open always records a volume size. A Volume assembled by other means may
-	// not have one, and then there is nothing to bound the run list against, so
-	// the checked arithmetic is the only limit.
-	ceiling := uint64(math.MaxUint64)
-	if v.volumeSize != 0 {
-		ceiling = v.volumeSize / uint64(v.mftRecordSize)
-	}
-
-	var (
-		totalMFTBytes uint64
-		overflow      bool
-	)
-	for _, run := range v.mftDataRuns {
-		hi, runBytes := bits.Mul64(run.LengthClusters, uint64(v.bytesPerCluster))
-		if hi != 0 {
-			overflow = true
-			break
-		}
-
-		sum, carry := bits.Add64(totalMFTBytes, runBytes, 0)
-		if carry != 0 {
-			overflow = true
-			break
-		}
-		totalMFTBytes = sum
-	}
+	ceiling := v.mftRecordCeiling()
+	totalMFTBytes, ok := runListBytes(v.mftDataRuns, v.bytesPerCluster)
 
 	// A run list whose arithmetic overflows says nothing trustworthy about how
 	// large the table is, so the volume's own ceiling stands in rather than the
 	// wrapped figure — which would otherwise come out as zero and hide the whole
 	// table. With no volume size, the bytes counted before the overflow are the
 	// only bound left.
-	if overflow && v.volumeSize != 0 {
+	if !ok && v.volumeSize != 0 {
 		return ceiling
 	}
 
-	if entries := totalMFTBytes / uint64(v.mftRecordSize); entries < ceiling {
-		return entries
-	}
+	return min(totalMFTBytes/uint64(v.mftRecordSize), ceiling)
+}
 
-	return ceiling
+// mftRecordCeiling is the number of MFT records the volume could physically
+// hold. Open always records a volume size. A Volume assembled by other means
+// may not have one, and then there is nothing to bound the run list against, so
+// checked arithmetic is the only limit.
+func (v *Volume) mftRecordCeiling() uint64 {
+	if v.volumeSize == 0 || v.mftRecordSize == 0 {
+		return math.MaxUint64
+	}
+	return v.volumeSize / uint64(v.mftRecordSize)
+}
+
+// runListBytes totals the bytes a run list maps. A run length is an unbounded
+// uint64 off disk, so the arithmetic is checked: on overflow it returns the
+// bytes counted before the run that overflowed, and false.
+func runListBytes(runs []DataRun, bytesPerCluster uint32) (uint64, bool) {
+	var total uint64
+	for _, run := range runs {
+		hi, runBytes := bits.Mul64(run.LengthClusters, uint64(bytesPerCluster))
+		if hi != 0 {
+			return total, false
+		}
+		sum, carry := bits.Add64(total, runBytes, 0)
+		if carry != 0 {
+			return total, false
+		}
+		total = sum
+	}
+	return total, true
 }
 
 func (v *Volume) ensureMFTParentMap() {
@@ -430,6 +432,11 @@ func (v *Volume) Open(entryNum uint64) (*File, error) {
 	}
 
 	if v.strict {
+		// Checked first: an incomplete merge is the cause when a stream's runs
+		// also come up short, and the more useful thing to report.
+		if err := entry.AttributeListError(); err != nil {
+			return nil, &StrictError{Record: entryNum, VCN: -1, Check: "attribute-list", Err: err}
+		}
 		if err := v.verifyDataCoverage(entryNum, entry); err != nil {
 			return nil, err
 		}
@@ -915,7 +922,8 @@ func (f *File) ReadDir() ([]DirEntry, error) {
 // still yields the names in the blocks that survived -- but it is never
 // silent, because a caller cannot otherwise tell a small directory from a
 // truncated one. A free block that fails to parse is not counted: nothing live
-// was lost with it.
+// was lost with it. Nor is a block with no INDX magic that the tree does not
+// reach, which is one the directory has not filled yet.
 func (f *File) readIndexAllocation(attr *NonResidentAttribute, indexRecordSize int, acc *dirEntryAccumulator) (int, error) {
 	// Read all index allocation data
 	size := attr.RealSize
@@ -952,10 +960,12 @@ func (f *File) readIndexAllocation(attr *NonResidentAttribute, indexRecordSize i
 
 		idxEntries, err := parseIndexRecord(data[offset : offset+indexRecordSize])
 		if err != nil {
-			if inUse && !errors.Is(err, errNotIndexRecord) {
-				// Unallocated blocks in the run are expected and carry no
-				// magic; anything that claims to be an INDX record and then
-				// fails to parse is a real loss and is counted.
+			// Unallocated blocks in the run are expected and carry no magic;
+			// anything that claims to be an INDX record and then fails to
+			// parse is a real loss and is counted. So is a live block the
+			// tree points at that has no magic at all, such as one zeroed:
+			// the entry pointing at it says names were there.
+			if inUse && (!errors.Is(err, errNotIndexRecord) || reached[block]) {
 				skipped++
 			}
 			continue

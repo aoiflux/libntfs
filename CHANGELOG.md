@@ -2,6 +2,126 @@
 
 All notable changes to libntfs are recorded here. Versions follow the git tags.
 
+## v0.4.0
+
+MFT walks can now promise not to lose part of a volume without saying so, and a
+`$MFT` that continues in extension records is read whole.
+
+A walk given `WalkConfig.StopOnReadError` either delivers every live MFT record
+whole, live meaning the `$MFT`'s own `$BITMAP` marks it in use, or returns an
+`*MFTError` naming the first record it could not deliver, after delivering
+those before it. It never returns nil having stepped over a live record.
+Without it, `WalkConfig.OnSkip` is called once for each live record not
+delivered whole, in entry order. It receives the path when the walk knows one,
+the record number, a `SkipReason` (`read-error`, `unaddressable`,
+`corrupt-record`, `torn-record` or `partial-record`) and the error. Only
+`partial-record` delivers the record afterwards, holding what could be read.
+Free records are not skips. With neither option set, walks behave exactly as in
+v0.3.6.
+
+### Fixed
+
+- **NTFS-W1.** A `$MFT` whose `$DATA` run list continues in extension records
+  was read with the base record's runs only. `Open` resolved the `$MFT`'s
+  `$ATTRIBUTE_LIST` before it knew any runs, so every extension record failed
+  to read and the failure was discarded. Records past the first extent were
+  then invisible to every walk and to `GetMFTEntry`, and `MFTDataRunsError`
+  returned nil. `Open` now loads the base record's runs first, reads the
+  extension records through them, and then uses the merged list. **On a volume
+  whose `$MFT` continues in extension records (typically a large or aged one),
+  callers of `WalkMFT`, `EachMFTEntry`, `EachMFTEntryContext`, `WalkFiles`,
+  `Report`, `ReportContext`, `MFTEntryCount`, `GetMFTEntry` and `PathFor` now
+  see the records past the first extent.** A report lists more files, and a
+  comparison against output from v0.3.6 shows them as created. The old output
+  was wrong; this is the fix.
+- **NTFS-W3.** `MFTDataRunsError` checked only that the `$MFT` runs lie inside
+  the volume. It now also reports a run list that maps less than the `$MFT`'s
+  `$DATA` declares. The new `*MFTRunCoverageError`, which matches
+  `ErrInvalidMFTRuns`, gives the records `[Addressable, Declared)` that no read
+  can reach, joined with whatever stopped an extension record from being read.
+  A caller that refuses a volume when `MFTDataRunsError` is non-nil now refuses
+  these volumes too.
+- **NTFS-W4.** An `$ATTRIBUTE_LIST` that could not be merged in full was passed
+  over, and the entry was returned as if whole. That covers an extension record
+  that is unreadable, torn or blank; an attribute the list names that is missing
+  from its record; a list entry naming record 0; and a list that is itself
+  unreadable, unparsable or cut short. The entry is still returned with what
+  could be read, and the new `(*MFTEntry).AttributeListError` says what is
+  missing.
+- **NTFS-W5.** Tolerant `ReadDir` dropped, with no error, the names in an index
+  block that the B-tree points at and `$BITMAP:$I30` marks in use, if the block
+  had no INDX magic, as a zeroed block does. Such a block is now counted, so
+  `ReadDir` returns a `*PartialDirError`. A block with no magic that the tree
+  does not reach is still taken for one the directory has not filled.
+- **NTFS-W6.** `VerifyReparseIndex` walked the MFT passing over records it
+  could not read. A live record carrying a reparse point that `$R` did not list
+  was never seen, and the index was called exact. Such a record now fails the
+  check with a `*StrictError` (check `mft-walk`).
+
+### Changed
+
+- Every error from `GetMFTEntry` is now an `*MFTError` naming the record. A
+  failed read used to be a bare `*IOError`, and it still matches one. A blank
+  record matches the new `ErrMFTEntryBlank`, a BAAD one `ErrMFTEntryBAAD`, and a
+  record the run list does not locate `ErrMFTEntryUnaddressable`. A torn record
+  now matches `ErrInvalidMFTEntry` as well as `ErrUpdateSequence`. The text of
+  a blank or BAAD error is unchanged. A read failure now starts with
+  `MFT entry N: read:`, and an unaddressable or torn record carries its
+  sentinel's text, so a caller matching on message text should use `errors.Is`
+  or `errors.As` instead.
+- `Options.Strict` adds two checks: `mft-coverage`, where `OpenWithOptions`
+  refuses a `$MFT` whose run list maps less than it declares, and
+  `attribute-list`, where `(*Volume).Open` refuses a record whose
+  `$ATTRIBUTE_LIST` was not merged in full.
+- `VerifyReparseIndex` needs the `$MFT` `$BITMAP`, which every volume Windows
+  or ntfs-3g formats carries. Without it the check fails with `mft-walk`.
+- `WalkConfig` now holds a func field, `OnSkip`, so two values can no longer be
+  compared with `==`.
+- `EachMFTEntry` and `ReportContext` now run as `WalkMFT` and
+  `ReportWithConfig` with a zero `WalkConfig`. Their results are unchanged.
+
+### Added
+
+- **NTFS-W2.** `WalkConfig.StopOnReadError` and `WalkConfig.OnSkip`, with
+  `SkipReason` and the constants `SkipReadError`, `SkipUnaddressable`,
+  `SkipCorruptRecord`, `SkipTornRecord` and `SkipPartialRecord`. `WalkMFT`,
+  `WalkFiles` and the new `ReportWithConfig` honour them. The type and
+  `SkipReadError`'s value match libfat and libxfat.
+- `(*Volume).MFTRecordInUse`, the `$MFT` `$BITMAP`'s answer for one record.
+  Together with `GetMFTEntry` and `AttributeListError` it tells a free record
+  from an unreadable or a partial one.
+- `(*Volume).ReportWithConfig` and `(*MFTEntry).AttributeListError`.
+- `MFTRunCoverageError`, `ErrIncompleteAttributeList`, `ErrInvalidMFTBitmap`,
+  and `ErrMFTEntryBlank`, `ErrMFTEntryBAAD` and `ErrMFTEntryUnaddressable`, the
+  last three wrapping `ErrInvalidMFTEntry`.
+
+### Documented
+
+- The README's new section "Walks that account for every record" covers the
+  contract, the reasons and which of them deliver the record, the bitmap rule
+  and its limit, and the three-way lookup by record number.
+
+### Tests
+
+- A `$MFT` split across two extents, with its extension record in the first
+  extent (read whole) and in the second (reported, and refused as
+  `mft-coverage`), and a run list shorter than its allocation.
+- Every way an `$ATTRIBUTE_LIST` merge comes up short, resident and
+  non-resident, with the strict refusal.
+- Every skip reason through `WalkMFT`, `WalkFiles` and `ReportWithConfig`,
+  sequential and on a worker pool. Each checks that the default walk is
+  unchanged, that `StopOnReadError` refuses, that `OnSkip` is called once with
+  path, record, reason and error, and that an `OnSkip` error comes back
+  unchanged.
+- Unaddressable records in a sparse run and past the runs, free records that
+  stay silent, and an `$MFT` bitmap that is missing, short, or does not mark
+  record 0.
+- `MFTRecordInUse`'s three outcomes, and concurrent walks with separate
+  `OnSkip` callbacks under `-race`.
+- The reachable zeroed INDX block, and the torn reparse-point record.
+- Fuzz target `FuzzWalkMFTStrict`, and `TestCorpusStrictWalkIsClean` for a
+  real volume.
+
 ## v0.3.6
 
 Compressed streams decode at the right unit size, WOF-compacted files stop

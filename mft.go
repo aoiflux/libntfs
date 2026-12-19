@@ -1,6 +1,7 @@
 package libntfs
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -30,9 +31,11 @@ func (v *Volume) GetMFTEntry(entryNum uint64) (*MFTEntry, error) {
 		return nil, err
 	}
 
-	// Best-effort merge of attributes referenced via $ATTRIBUTE_LIST.
-	// Some system files (for example $LogFile) keep primary $DATA extents in extension records.
-	_ = v.resolveAttributeList(entry, entryNum)
+	// Merge attributes referenced via $ATTRIBUTE_LIST. Some system files (for
+	// example $LogFile) keep primary $DATA extents in extension records. What
+	// could not be merged stays on the entry, so a caller is told the entry is
+	// partial rather than handed it as whole.
+	entry.attrListErr = v.resolveAttributeList(entry, entryNum)
 
 	v.cacheMFTEntry(entryNum, entry)
 
@@ -82,7 +85,8 @@ func (v *Volume) cacheMFTEntry(entryNum uint64, entry *MFTEntry) {
 // The count is capped at the records the volume itself could hold, that is
 // volume bytes over record size, so a damaged $MFT run list cannot report an
 // MFT larger than the disk. [Volume.MFTDataRunsError] reports a run list that
-// does not lie inside the volume.
+// does not lie inside the volume, or that maps less than the $MFT declares, in
+// which case records past the count exist but no read reaches them.
 //
 // It returns an error only when the volume is closed or its MFT is not
 // initialized; otherwise it always succeeds.
@@ -98,19 +102,24 @@ func (v *Volume) MFTEntryCount() (uint64, error) {
 	return v.maxMFTEntries(), nil
 }
 
-// MFTDataRunsError reports that the $MFT's own $DATA run list does not describe
-// a region inside this volume, which one flipped byte in the run list is enough
-// to cause.
+// MFTDataRunsError reports that the $MFT's own $DATA run list cannot be trusted
+// to locate every record: it does not describe a region inside this volume,
+// which one flipped byte in the run list is enough to cause, or it maps less
+// than the $MFT declares.
 //
-// nil means the run list checked out against the volume's cluster count. A
-// non-nil error matches [ErrInvalidMFTRuns]: a run reaches past the last
-// cluster, or the runs total more clusters than the volume has. The volume is
-// still readable and the records it really holds are still reachable, but the
+// nil means the run list, with any part held in $MFT extension records merged
+// in, checked out against the volume's cluster count and covers the $MFT's
+// declared size. A non-nil error matches [ErrInvalidMFTRuns]: a run reaches
+// past the last cluster, the runs total more clusters than the volume has, or
+// the runs come up short of the allocation. In the last case the error also
+// matches [*MFTRunCoverageError], which names the records no read can reach,
+// and joins whatever stopped an extension record from being read. The volume is
+// still readable and the records the runs do map are still reachable, but the
 // run list is not to be trusted. [Volume.MFTEntryCount] is at most volume bytes
 // over record size whether or not this is set, so on such a volume it may be
 // that ceiling rather than the figure on disk. A volume opened with
-// Options.Strict fails to open in this case instead, with a [*StrictError]
-// (check "mft-runs"), so this is always nil there.
+// Options.Strict fails to open in these cases instead, with a [*StrictError]
+// (check "mft-runs" or "mft-coverage"), so this is always nil there.
 func (v *Volume) MFTDataRunsError() error {
 	return v.mftRunsErr
 }
@@ -118,32 +127,15 @@ func (v *Volume) MFTDataRunsError() error {
 // EachMFTEntry calls fn for every parsable MFT record on the volume, in entry
 // number order. Records that fail to parse are skipped silently, so a corrupt or
 // unallocated entry does not end the walk. If fn returns a non-nil error,
-// iteration stops and that error is returned to the caller.
+// iteration stops and that error is returned to the caller. To fail on, or be
+// told of, a live record that is skipped, use [Volume.WalkMFT] with
+// WalkConfig.StopOnReadError or OnSkip.
 //
 // Entries visited here pass through the MFT cache, which is bounded by
 // DefaultMFTCacheSize, so a full-table walk will not grow memory without limit
 // and will not evict its way to a fully cached table either.
 func (v *Volume) EachMFTEntry(fn func(entryNum uint64, e *MFTEntry) error) error {
-	count, err := v.MFTEntryCount()
-	if err != nil {
-		return err
-	}
-
-	for entryNum := uint64(0); entryNum < count; entryNum++ {
-		entry, err := v.GetMFTEntry(entryNum)
-		if err != nil {
-			if errors.Is(err, ErrVolumeClosed) {
-				return err
-			}
-			continue // Skip unallocated, bad, or otherwise unparsable records
-		}
-
-		if err := fn(entryNum, entry); err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return v.WalkMFT(context.Background(), WalkConfig{}, fn)
 }
 
 func fileReferenceRecordNumber(ref uint64) uint64 {
@@ -295,46 +287,35 @@ type attrChunk struct {
 	attr     *Attribute
 }
 
+// maxAttributeListSize bounds the buffer a non-resident $ATTRIBUTE_LIST is read
+// into, since a corrupt RealSize would otherwise size it. Real lists are a few
+// KiB; this is far past any record count a volume can reach.
+const maxAttributeListSize = 64 << 20
+
 // resolveAttributeList merges attributes from MFT extension records into the
 // base entry.  For non-resident attributes split across multiple records (e.g.
 // large $INDEX_ALLOCATION, $DATA, $MFT) it stitches the data runs in
 // VCN order so callers see a single, contiguous run-list.
+//
+// The merge goes as far as the volume allows: a part that cannot be read or
+// found is left out, and the rest is still merged, because a damaged file's
+// other attributes are still worth reading. Every part left out is reported in
+// the returned error, which [MFTEntry.AttributeListError] hands to callers;
+// nil means the list was merged whole.
 func (v *Volume) resolveAttributeList(entry *MFTEntry, entryNum uint64) error {
-	attrList := entry.FindAttribute(AttrTypeAttributeList, "")
-	if attrList == nil {
-		return nil
+	listData, err := v.readAttributeList(entry)
+	if err != nil {
+		return incompleteAttributeList(entryNum, fmt.Errorf("read list: %w", err))
 	}
-
-	var listData []byte
-	if attrList.Resident != nil {
-		listData = attrList.Resident.Value
-	} else if attrList.NonResident != nil {
-		size := attrList.NonResident.RealSize
-		if size == 0 {
-			return nil
-		}
-
-		const maxAttributeListSize = 64 << 20
-		if size > maxAttributeListSize {
-			return fmt.Errorf("attribute list too large: %d", size)
-		}
-
-		buf := make([]byte, size)
-		n, err := v.ReadDataRuns(attrList.NonResident.DataRuns, 0, buf)
-		if err != nil && err != io.EOF {
-			return err
-		}
-		listData = buf[:n]
-	}
-
 	if len(listData) == 0 {
 		return nil
 	}
 
 	listEntries, err := parseAttributeListEntries(listData)
 	if err != nil {
-		return err
+		return incompleteAttributeList(entryNum, fmt.Errorf("parse list: %w", err))
 	}
+	var failures []error
 
 	// Collect extension-record chunks per logical attribute (type + name).
 	// We keep startVCN from the attribute list entry, not from the attribute
@@ -347,12 +328,23 @@ func (v *Volume) resolveAttributeList(entry *MFTEntry, entryNum uint64) error {
 	// Cache loaded extension entries so each record is read at most once, and
 	// remember which of their attributes a list entry has already claimed.
 	extCache := make(map[uint64]*MFTEntry)
+	unreadable := make(map[uint64]bool) // reported once, however many entries name it
 	claimed := make(map[*Attribute]bool)
 
 	for _, listEntry := range listEntries {
 		extNum := listEntry.BaseFileRef
-		if extNum == 0 || extNum == entryNum {
+		if extNum == entryNum {
 			// Belongs to base record; attributes already parsed.
+			continue
+		}
+		if extNum == MFTEntryMFT {
+			// Record 0 is the $MFT's own, never another file's extension, so
+			// a list naming it is damaged and the attribute is lost.
+			failures = append(failures, fmt.Errorf("attribute 0x%X %q (id %d) is listed in record 0, the $MFT's own",
+				listEntry.AttributeType, listEntry.Name, listEntry.AttributeID))
+			continue
+		}
+		if unreadable[extNum] {
 			continue
 		}
 
@@ -361,6 +353,8 @@ func (v *Volume) resolveAttributeList(entry *MFTEntry, entryNum uint64) error {
 			var fetchErr error
 			extEntry, fetchErr = v.readMFTEntry(extNum) // avoid recursive resolveAttributeList
 			if fetchErr != nil {
+				unreadable[extNum] = true
+				failures = append(failures, fetchErr)
 				continue
 			}
 			extCache[extNum] = extEntry
@@ -368,6 +362,8 @@ func (v *Volume) resolveAttributeList(entry *MFTEntry, entryNum uint64) error {
 
 		attr := matchAttributeListEntry(extEntry, listEntry, claimed)
 		if attr == nil {
+			failures = append(failures, fmt.Errorf("attribute 0x%X %q (id %d) not found in extension record %d",
+				listEntry.AttributeType, listEntry.Name, listEntry.AttributeID, extNum))
 			continue
 		}
 		claimed[attr] = true
@@ -494,7 +490,63 @@ func (v *Volume) resolveAttributeList(entry *MFTEntry, entryNum uint64) error {
 		}
 	}
 
-	return nil
+	return incompleteAttributeList(entryNum, failures...)
+}
+
+// readAttributeList returns the value of entry's $ATTRIBUTE_LIST, or nil when it
+// has none.
+func (v *Volume) readAttributeList(entry *MFTEntry) ([]byte, error) {
+	attrList := entry.FindAttribute(AttrTypeAttributeList, "")
+	switch {
+	case attrList == nil:
+		return nil, nil
+	case attrList.Resident != nil:
+		return attrList.Resident.Value, nil
+	case attrList.NonResident == nil:
+		return nil, nil
+	}
+
+	size := attrList.NonResident.RealSize
+	if size > maxAttributeListSize {
+		return nil, fmt.Errorf("%w: list of %d bytes exceeds %d", ErrInvalidAttribute, size, maxAttributeListSize)
+	}
+
+	buf := make([]byte, size)
+	n, err := v.ReadDataRuns(attrList.NonResident.DataRuns, 0, buf)
+	// Runs that map less than the list's size come back short with no error,
+	// and the entries past them are as lost as an unreadable cluster's.
+	if n < len(buf) {
+		if err == nil {
+			err = fmt.Errorf("%w: runs map %d of the list's %d bytes", ErrInvalidDataRun, n, size)
+		}
+		return nil, err
+	}
+	return buf, nil
+}
+
+// incompleteAttributeList reports the parts of record entryNum's
+// $ATTRIBUTE_LIST that could not be merged, or nil when there are none.
+func incompleteAttributeList(entryNum uint64, failures ...error) error {
+	if len(failures) == 0 {
+		return nil
+	}
+	return wrapMFTError(entryNum, "resolve attribute list",
+		fmt.Errorf("%w: %w", ErrIncompleteAttributeList, errors.Join(failures...)))
+}
+
+// AttributeListError reports that the entry's $ATTRIBUTE_LIST could not be
+// resolved in full: the list itself, or an extension record it names, could not
+// be read, or an attribute it names was not found there.
+//
+// The entry then holds only what could be read: names, streams or run-list
+// extents held in the missing records are absent, and a run list built from it
+// maps part of the stream. It is nil when the entry has no list or the list was
+// merged whole, and for an entry not read through a Volume. A non-nil error is
+// an [*MFTError] on the base record that matches [ErrIncompleteAttributeList]
+// and joins each failure. A volume opened with Options.Strict refuses such a
+// record in [Volume.Open] with a [*StrictError] (check "attribute-list").
+func (e *MFTEntry) AttributeListError() error {
+	return e.attrListErr
 }
 
 // matchAttributeListEntry finds the attribute an $ATTRIBUTE_LIST entry names
@@ -536,7 +588,9 @@ func (v *Volume) readMFTEntryAt(entryNum uint64, offset int64) (*MFTEntry, error
 	// Read MFT entry data
 	buf := make([]byte, v.mftRecordSize)
 	if _, err := v.reader.ReadAt(buf, offset); err != nil {
-		return nil, v.ioErrorAt("read", offset, int(v.mftRecordSize), err)
+		// The IOError names the offset; the record number is what a caller
+		// walking the table needs to report, so both travel together.
+		return nil, wrapMFTError(entryNum, "read", v.ioErrorAt("read", offset, int(v.mftRecordSize), err))
 	}
 
 	// Parse MFT entry
@@ -560,7 +614,7 @@ func (v *Volume) mftEntryVolumeOffset(entryNum uint64) (int64, error) {
 	entryOffset := entryNum * uint64(v.mftRecordSize)
 
 	if len(v.mftDataRuns) == 0 {
-		return 0, fmt.Errorf("MFT entry %d beyond MFT size", entryNum)
+		return 0, errMFTEntryBeyondRuns(entryNum)
 	}
 
 	runEnds := v.mftRunEnds()
@@ -569,7 +623,7 @@ func (v *Volume) mftEntryVolumeOffset(entryNum uint64) (int64, error) {
 		return runEnds[i] > entryOffset
 	})
 	if runIdx >= len(v.mftDataRuns) {
-		return 0, fmt.Errorf("MFT entry %d beyond MFT size", entryNum)
+		return 0, errMFTEntryBeyondRuns(entryNum)
 	}
 
 	run := v.mftDataRuns[runIdx]
@@ -580,12 +634,24 @@ func (v *Volume) mftEntryVolumeOffset(entryNum uint64) (int64, error) {
 	offsetInRun := entryOffset - runStart
 
 	if run.IsSparse {
-		return 0, fmt.Errorf("MFT entry %d is in sparse region", entryNum)
+		return 0, fmt.Errorf("%w: MFT entry %d is in a sparse run", ErrMFTEntryUnaddressable, entryNum)
 	}
 
 	cluster := uint64(run.StartCluster)
 	clusterOffset := cluster * uint64(v.bytesPerCluster)
 	return int64(clusterOffset + offsetInRun), nil
+}
+
+// errMFTEntryBeyondRuns is why record entryNum cannot be located: it lies past
+// the $MFT's run list.
+func errMFTEntryBeyondRuns(entryNum uint64) error {
+	return fmt.Errorf("%w: MFT entry %d beyond MFT size", ErrMFTEntryUnaddressable, entryNum)
+}
+
+// errMFTEntryPastRuns is the error GetMFTEntry gives for record entryNum when
+// it lies past the $MFT's run list, for a walk to report without reading.
+func errMFTEntryPastRuns(entryNum uint64) error {
+	return wrapMFTError(entryNum, "calculate offset", errMFTEntryBeyondRuns(entryNum))
 }
 
 // parseMFTEntry parses an MFT entry from raw bytes.
@@ -615,6 +681,7 @@ func parseMFTRecordCore(entry *MFTEntry, buf []byte, entryNum uint64, recordSize
 	// Reset the fields the header parse below does not assign, and keep the
 	// attribute slice's backing array so reuse avoids regrowing it.
 	entry.Reserved = 0
+	entry.attrListErr = nil
 	entry.UpdateSeqArray = entry.UpdateSeqArray[:0]
 	entry.Attributes = entry.Attributes[:0]
 	entry.RecordNumber = uint32(entryNum)
@@ -638,10 +705,10 @@ func parseMFTRecordCore(entry *MFTEntry, buf []byte, entryNum uint64, recordSize
 	// Validate magic number
 	if entry.Magic != MFTMagicFILE {
 		if entry.Magic == MFTMagicBAAD {
-			return fmt.Errorf("%w: entry marked as bad (BAAD)", ErrInvalidMFTEntry)
+			return ErrMFTEntryBAAD
 		}
 		if entry.Magic == MFTMagicZERO {
-			return fmt.Errorf("%w: entry not allocated", ErrInvalidMFTEntry)
+			return ErrMFTEntryBlank
 		}
 		return fmt.Errorf("%w: invalid magic 0x%X", ErrInvalidMFTEntry, entry.Magic)
 	}
@@ -654,7 +721,7 @@ func parseMFTRecordCore(entry *MFTEntry, buf []byte, entryNum uint64, recordSize
 
 	// Apply update sequence array (fixup)
 	if err := applyUpdateSequence(buf, entry.UpdateSeqOffset, entry.UpdateSeqSize); err != nil {
-		return fmt.Errorf("update sequence failed: %w", err)
+		return fmt.Errorf("%w: update sequence failed: %w", ErrInvalidMFTEntry, err)
 	}
 
 	// Parse attributes

@@ -237,9 +237,11 @@ MFT-level:
 - (*Volume).GetMFTEntry(entryNum uint64) (*MFTEntry, error)
 - (*Volume).MFTEntryCount() (uint64, error)
 - (*Volume).MFTDataRunsError() error
+- (*Volume).MFTRecordInUse(entryNum uint64) (bool, error)
 - (*Volume).EachMFTEntry(fn func(entryNum uint64, e *MFTEntry) error) error
 - (*Volume).EachMFTEntryContext(ctx context.Context, fn func(entryNum uint64, e *MFTEntry) error) error
 - (*MFTEntry).FileNames() ([]*FileName, error)
+- (*MFTEntry).AttributeListError() error
 
 Path- and walk-level:
 
@@ -248,6 +250,8 @@ Path- and walk-level:
 - (*Volume).WalkMFT(ctx context.Context, cfg WalkConfig, fn func(entryNum uint64, e *MFTEntry) error) error
 - (*Volume).Report() (*NTFSReport, error)
 - (*Volume).ReportContext(ctx context.Context) (*NTFSReport, error)
+- (*Volume).ReportWithConfig(ctx context.Context, cfg WalkConfig) (*NTFSReport, error)
+- WalkConfig.StopOnReadError, WalkConfig.OnSkip, SkipReason
 
 File-level:
 
@@ -435,19 +439,27 @@ index and the INDX block VCN, and matching `ErrStrictViolation`:
   Windows and ntfs-3g write. A key with only the Win32 `0x10` bit lists as a
   directory by default but fails this check, whether the record it names is a
   directory or a file.
-- `(*Volume).Open` checks that every non-resident `$DATA`'s runs cover exactly its
+- `(*Volume).Open` checks that the record's `$ATTRIBUTE_LIST` was merged in
+  full (check `attribute-list`; by default `(*MFTEntry).AttributeListError`
+  reports it), and that every non-resident `$DATA`'s runs cover exactly its
   allocated size, with the real size inside it.
 - `OpenWithOptions` checks that the `$MFT`'s own run list lies inside the volume
-  (check `mft-runs`). By default the volume opens anyway and
-  `(*Volume).MFTDataRunsError` reports it; `MFTEntryCount` never exceeds what
-  the volume could hold.
+  (check `mft-runs`) and, with any part held in `$MFT` extension records merged
+  in, maps the whole size the `$MFT` declares (check `mft-coverage`). By default
+  the volume opens anyway and `(*Volume).MFTDataRunsError` reports it;
+  `MFTEntryCount` never exceeds what the volume could hold.
 - Reading a compressed stream requires compression unit 4
   (`StandardCompressionUnit`), as the Linux driver does (check
   `compression-unit`). `ReadSupport` and `Streams` report the same verdict.
 
 `(*Volume).VerifyReparseIndex` runs the same checks over `$Extend\$Reparse:$R`
 and compares its keys with every reparse point on the volume, whatever `Strict`
-says.
+says. A live record it cannot read fails the check (`mft-walk`), since it may
+carry a reparse point `$R` is missing.
+
+`Strict` does not change what a walk delivers. A walk takes its own per-call
+`WalkConfig.StopOnReadError` instead; see
+[Walks that account for every record](#walks-that-account-for-every-record).
 
 Use `ReadSupport` to check whether the primary `$DATA` stream is readable, and
 whether it is resident, sparse, compressed, encrypted, or WOF-compacted, before
@@ -514,6 +526,80 @@ sequential one returns and the callback needs no locking. It is sequential by
 default; opt into the pool with `WalkConfig{Workers: libntfs.WorkersAuto}` when
 the underlying reader actually serves concurrent reads concurrently.
 
+### Walks that account for every record
+
+By default a walk passes over a record it cannot read or parse, since a walk
+over a whole volume routinely meets free records that read as blank. A caller
+comparing two states of a volume cannot afford that: a record one walk missed
+reads as a deleted or a created file. Two `WalkConfig` options close the gap,
+for `WalkMFT`, `WalkFiles` and `ReportWithConfig`:
+
+```go
+// Fail rather than step over anything.
+err := vol.WalkFiles(ctx, libntfs.WalkConfig{StopOnReadError: true}, fn)
+
+// Or compare what can be read, and list what could not.
+err = vol.WalkFiles(ctx, libntfs.WalkConfig{
+    OnSkip: func(path string, entryNum uint64, reason libntfs.SkipReason, err error) error {
+        log.Printf("record %d skipped (%s): %v", entryNum, reason, err)
+        return nil // An error here stops the walk and is returned unchanged.
+    },
+}, fn)
+```
+
+A record counts only when it is *live*, meaning the `$MFT`'s own `$BITMAP`
+marks it in use. A free record that does not parse is free space, not an
+omission, and a free record that does parse, such as a deleted file, is
+delivered as always. With `StopOnReadError`, a walk either delivers every live
+record whole or returns an `*MFTError` naming the first one it could not, after
+delivering those before it. `OnSkip` is called once per live record not
+delivered whole, in entry order, from the goroutine that runs the callback, and
+never when `StopOnReadError` is set. Nothing accumulates on the volume, so
+concurrent walks each see only their own skips. With neither set, a walk
+behaves as it always has.
+
+| Reason | What happened | `err` matches | Record delivered |
+|---|---|---|---|
+| `SkipReadError` (`read-error`) | Its bytes could not be read | `*IOError` | No |
+| `SkipUnaddressable` (`unaddressable`) | The `$MFT` run list does not locate it: a sparse run, or past the runs | `ErrMFTEntryUnaddressable` | No |
+| `SkipCorruptRecord` (`corrupt-record`) | Read but does not parse: blank, BAAD, or a bad signature, header or attribute | `ErrMFTEntryBlank`, `ErrMFTEntryBAAD`, or `ErrInvalidMFTEntry` | No |
+| `SkipTornRecord` (`torn-record`) | Its update sequence check failed, as an interrupted write leaves it | `ErrUpdateSequence` | No |
+| `SkipPartialRecord` (`partial-record`) | Parsed, but its `$ATTRIBUTE_LIST` could not be resolved in full | `ErrIncompleteAttributeList` | Yes, once `OnSkip` returns nil, holding what could be read |
+
+Records before a skip are always delivered. `path` is the path `WalkFiles` or a
+report would have delivered the record under, which only a partial record has;
+for every other reason it is `""`, because NTFS keeps a file's name in its own
+record. A file under a skipped directory is delivered under `/$ORPHAN`. No reason
+covers a record visited twice: a walk visits each record once, and a file's hard
+links are names inside one record. Treat a reason you do not recognise as
+damage, since later releases may add some.
+
+Setting either option costs one read of the `$MFT` `$BITMAP` per volume. If the
+bitmap is missing, unreadable, shorter than the `$MFT` declares, or does not
+mark the `$MFT` itself in use, the walk fails with `ErrInvalidMFTBitmap` before
+anything is delivered. A record and its bitmap bit that both read as zeros look
+free; nothing else on the volume can tell those apart.
+
+To prove a record is really absent in one state before calling a file added or
+deleted, ask the bitmap and the record together:
+
+```go
+inUse, err := vol.MFTRecordInUse(n) // the $MFT $BITMAP's answer
+entry, readErr := vol.GetMFTEntry(n)
+switch {
+case err != nil:
+    // the bitmap is unusable (ErrInvalidMFTBitmap)
+case !inUse:
+    // free
+case readErr != nil:
+    // in use but unreadable
+case entry.AttributeListError() != nil:
+    // in use, but holding only part of its attributes
+default:
+    // in use; entry.SequenceNum identifies this use of the record
+}
+```
+
 ### Reports
 
 `Report` produces a flat listing of every file and directory, deleted and
@@ -535,7 +621,9 @@ A report walks the MFT twice — once to map every record's name and parent, onc
 to describe the files — which on a volume with tens of millions of records is
 the longest thing this library does. Use `ReportContext` to cancel it. A
 cancelled report returns the context's error and no partial listing, since a
-truncated report that looks complete is worse than none.
+truncated report that looks complete is worse than none. `ReportWithConfig`
+takes a `WalkConfig`, so a report can run on the worker pool and refuse, or
+list, the records it could not read, as described above.
 
 ## Parsing a Standalone $MFT
 
@@ -600,7 +688,10 @@ Each call invalidates the previous one's results, so copy anything you intend to
 keep.
 
 To walk the MFT of a live volume instead, use `MFTEntryCount` to get the bound
-and tolerate per-entry errors, or let `EachMFTEntry` do both:
+and tolerate per-entry errors, or let `EachMFTEntry` do both. It passes over
+records it cannot parse silently; to refuse or list the live ones, use `WalkMFT`
+with `StopOnReadError` or `OnSkip`, as described under
+[Walks that account for every record](#walks-that-account-for-every-record).
 
 ```go
 err := vol.EachMFTEntry(func(entryNum uint64, e *libntfs.MFTEntry) error {
@@ -1063,6 +1154,14 @@ if errors.Is(err, libntfs.ErrInvalidIndex) {
     // entries still holds whatever survived; see PartialDirError above.
 }
 ```
+
+A record that cannot be had says why. Every error from `GetMFTEntry` is an
+`*MFTError` naming the record. It matches `ErrMFTEntryBlank`, `ErrMFTEntryBAAD`
+or `ErrMFTEntryUnaddressable`, which all wrap `ErrInvalidMFTEntry`, or
+`ErrUpdateSequence` for a torn record, or it carries the `*IOError` of a failed
+read. `MFTDataRunsError` matches `ErrInvalidMFTRuns`. When the `$MFT` run list
+maps less than the `$MFT` declares, it also matches `*MFTRunCoverageError`,
+whose `Addressable` and `Declared` bound the records no read reaches.
 
 The read-only sentinels nest the same way. `ErrReadOnlyMode`, returned by a
 volume opened read-only on purpose, wraps `ErrReadOnlyVolume`, which is what a

@@ -2,6 +2,7 @@ package libntfs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"math/bits"
@@ -147,7 +148,10 @@ const reparseKeySize = 12
 // (tag, then file reference) in ULONGS order; and the keys have to name
 // exactly the in-use records that carry a $REPARSE_POINT, each with the tag
 // that record's reparse point holds. It walks the whole MFT to establish the
-// second, so it costs a full volume read.
+// second, so it costs a full volume read, and it judges which records are in
+// use by the $MFT's own $BITMAP: a live record it cannot read fails the check
+// (check "mft-walk"), since it may carry a reparse point $R is missing, as does
+// a volume whose $MFT $BITMAP is unusable.
 //
 // The first discrepancy is returned as a [*StrictError] naming the record and
 // check; nil means the index is exact.
@@ -194,8 +198,11 @@ func (v *Volume) VerifyReparseIndex() error {
 		return err
 	}
 
+	// A live record the walk cannot read may carry a reparse point $R ought to
+	// list, so the index cannot be called exact past it: the walk refuses such
+	// a record rather than passing over it.
 	onDisk := make(map[uint64]uint32)
-	err = v.WalkMFT(context.Background(), WalkConfig{}, func(entryNum uint64, e *MFTEntry) error {
+	err = v.WalkMFT(context.Background(), WalkConfig{StopOnReadError: true}, func(entryNum uint64, e *MFTEntry) error {
 		if !e.IsInUse() || e.BaseRecordRef != 0 {
 			return nil
 		}
@@ -212,7 +219,7 @@ func (v *Volume) VerifyReparseIndex() error {
 		return nil
 	})
 	if err != nil {
-		return err
+		return mftWalkStrictError(err)
 	}
 
 	for _, ref := range slices.Sorted(maps.Keys(onDisk)) {
@@ -233,6 +240,24 @@ func (v *Volume) VerifyReparseIndex() error {
 		}
 	}
 	return nil
+}
+
+// mftWalkStrictError turns the error that stopped a StopOnReadError walk into
+// the *StrictError a verifier reports (check "mft-walk"), naming the record the
+// walk could not deliver whole, or record 0 when the $MFT's own $BITMAP was
+// unusable. An error that is already a *StrictError, or a closed volume, is
+// returned as is.
+func mftWalkStrictError(err error) error {
+	var se *StrictError
+	if errors.As(err, &se) || errors.Is(err, ErrVolumeClosed) {
+		return err
+	}
+	record := uint64(MFTEntryMFT)
+	var me *MFTError
+	if errors.As(err, &me) {
+		record = me.Entry
+	}
+	return &StrictError{Record: record, VCN: -1, Check: "mft-walk", Err: err}
 }
 
 // openExtendChild opens the $Extend entry called name.

@@ -214,6 +214,31 @@ func (idx *pathIndex) pathFor(entryNum uint64) string {
 	return joinPathParts(parts)
 }
 
+// identity is what [Volume.WalkFiles] hands its callback with record entryNum:
+// the path, and the parent's record and sequence numbers.
+func (idx *pathIndex) identity(entryNum uint64) (string, uint64, uint16) {
+	meta, ok := idx.meta[entryNum]
+	if !ok {
+		return orphanPath(entryNum), 0, 0
+	}
+	return idx.pathFor(entryNum), meta.parent, meta.parentSeq
+}
+
+// path is the path [Volume.WalkFiles] delivers record entryNum under.
+func (idx *pathIndex) path(entryNum uint64) string {
+	path, _, _ := idx.identity(entryNum)
+	return path
+}
+
+// pathIndexConfig is the configuration a walk's first pass, which only builds
+// the path index, runs with. OnSkip is left to the second pass, which reports
+// each record once and with its path; StopOnReadError stays, so a walk that is
+// going to fail does so before a whole pass.
+func pathIndexConfig(cfg WalkConfig) WalkConfig {
+	cfg.OnSkip = nil
+	return cfg
+}
+
 // WalkFiles walks every parsable MFT record and hands the callback the record
 // together with the path it sits at and the parent it names.
 //
@@ -239,7 +264,11 @@ func (idx *pathIndex) pathFor(entryNum uint64) string {
 //
 // This costs two passes over the MFT: one to build the parent map, one to
 // deliver. cfg applies to both, ctx cancels both, and delivery ordering and
-// callback guarantees are exactly [Volume.WalkMFT]'s.
+// callback guarantees are exactly [Volume.WalkMFT]'s, StopOnReadError and
+// OnSkip included. OnSkip is called during the second pass, once per record,
+// and is given the path for a [SkipPartialRecord]. A record whose directory was
+// skipped cannot have its path followed, so it is delivered under [OrphanDir],
+// as when its parent is gone.
 //
 // The entries handed to fn come from the volume's cache and are shared with
 // every other caller. Treat them as read-only.
@@ -250,17 +279,13 @@ func (v *Volume) WalkFiles(ctx context.Context, cfg WalkConfig,
 		ctx = context.Background()
 	}
 
-	idx, err := v.buildPathIndex(ctx, cfg)
+	idx, err := v.buildPathIndex(ctx, pathIndexConfig(cfg))
 	if err != nil {
 		return err
 	}
 
-	return v.WalkMFT(ctx, cfg, func(entryNum uint64, e *MFTEntry) error {
-		meta, ok := idx.meta[entryNum]
-		if !ok {
-			return fn(orphanPath(entryNum), 0, 0, e)
-		}
-
-		return fn(idx.pathFor(entryNum), meta.parent, meta.parentSeq, e)
+	return v.walkMFT(ctx, cfg, idx.path, func(entryNum uint64, e *MFTEntry) error {
+		path, parentRef, parentSeq := idx.identity(entryNum)
+		return fn(path, parentRef, parentSeq, e)
 	})
 }

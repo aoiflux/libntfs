@@ -1577,6 +1577,13 @@ var defaultTestGeometry = testGeometry{
 // layout.
 func buildTestNTFSImageGeometry(t testing.TB, g testGeometry, records map[uint64][]byte) []byte {
 	t.Helper()
+	return buildTestNTFSImageGeometryMFT(t, g, records)
+}
+
+// buildTestNTFSImageGeometryMFT is buildTestNTFSImageGeometry with mftAttrs
+// appended to the generated $MFT record, after its $DATA.
+func buildTestNTFSImageGeometryMFT(t testing.TB, g testGeometry, records map[uint64][]byte, mftAttrs ...[]byte) []byte {
+	t.Helper()
 
 	var (
 		bytesPerSector    = g.bytesPerSector
@@ -1609,9 +1616,9 @@ func buildTestNTFSImageGeometry(t testing.TB, g testGeometry, records map[uint64
 		flags:     MFTFlagInUse,
 		name:      "$MFT",
 		namespace: NamespaceWin32,
-		extraAttrs: [][]byte{
+		extraAttrs: append([][]byte{
 			buildNonResidentDataAttr(t, 2, uint64(mftCluster), mftClusters, uint32(clusterSize)),
-		},
+		}, mftAttrs...),
 	})
 
 	image := make([]byte, totalClusters*clusterSize)

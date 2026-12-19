@@ -122,7 +122,8 @@ type NTFSTimestamps struct {
 // carries its own identity — MFT record number, sequence number, and parent
 // reference — so two reports of the same volume can be diffed on something
 // sturdier than the path string. Errors from individual MFT entries are silently
-// skipped so a partial result is always returned.
+// skipped so a partial result is always returned; use [Volume.ReportWithConfig]
+// to refuse or be told of the live records skipped.
 //
 // It reads nothing but the volume and writes nothing to it. Use [Volume.ReportContext]
 // to cancel a report over a large volume.
@@ -138,6 +139,16 @@ func (v *Volume) Report() (*NTFSReport, error) {
 // returns the context's error; no partial report is returned, since a truncated
 // listing that looks complete is worse than none.
 func (v *Volume) ReportContext(ctx context.Context) (*NTFSReport, error) {
+	return v.ReportWithConfig(ctx, WalkConfig{})
+}
+
+// ReportWithConfig is [Volume.ReportContext] with a walk configuration. cfg's
+// workers apply to both passes, and StopOnReadError and OnSkip make the report
+// account for every live record as [Volume.WalkFiles] does: a report that
+// cannot do so returns an error and no report. OnSkip hears of a live system
+// record too, although the report does not list records 0 to 11, because a lost
+// system directory such as $Extend changes the paths of the files it does list.
+func (v *Volume) ReportWithConfig(ctx context.Context, cfg WalkConfig) (*NTFSReport, error) {
 	if v.IsClosed() {
 		return nil, ErrVolumeClosed
 	}
@@ -167,29 +178,26 @@ func (v *Volume) ReportContext(ctx context.Context) (*NTFSReport, error) {
 
 	// Pass 1: name and parent for every valid record, so paths can be
 	// reconstructed without walking ancestors once per file.
-	idx, err := v.buildPathIndex(ctx, WalkConfig{})
+	idx, err := v.buildPathIndex(ctx, pathIndexConfig(cfg))
 	if err != nil {
 		return nil, err
 	}
 
-	// Pass 2: emit one NTFSFile per user-space MFT entry.
-	// Skip the 12 reserved system metadata entries (0–11).
-	for i := uint64(MFTEntryExtend + 1); i < maxEntries; i++ {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+	// Pass 2: emit one NTFSFile per user-space MFT entry that carries a name.
+	err = v.walkMFT(ctx, cfg, idx.path, func(entryNum uint64, e *MFTEntry) error {
+		// The 12 reserved system metadata entries (0–11) are not listed.
+		if entryNum <= MFTEntryExtend {
+			return nil
 		}
-
-		meta, ok := idx.meta[i]
+		meta, ok := idx.meta[entryNum]
 		if !ok {
-			continue
+			return nil
 		}
-
-		mftEntry, err := v.GetMFTEntry(i)
-		if err != nil {
-			continue
-		}
-
-		report.Files = append(report.Files, v.describeEntry(i, meta, idx, mftEntry))
+		report.Files = append(report.Files, v.describeEntry(entryNum, meta, idx, e))
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	return report, nil

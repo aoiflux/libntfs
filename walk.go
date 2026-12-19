@@ -29,6 +29,40 @@ import (
 // walk on the calling goroutine with no goroutines started and no channels
 // allocated.
 
+// SkipReason names why a walk did not deliver a live MFT record whole; see
+// WalkConfig.OnSkip. The type, and SkipReadError's value, are those of libfat
+// and libxfat, so a caller of all three maps them once. A caller should treat a
+// reason it does not know as damage, since later releases may add reasons.
+//
+// There is no reason for a record visited twice. An MFT walk visits each record
+// once, and a file with several hard links is one record holding several
+// $FILE_NAMEs, so it is delivered once.
+type SkipReason string
+
+const (
+	// SkipReadError: the record's bytes could not be read. err matches *IOError.
+	SkipReadError SkipReason = "read-error"
+	// SkipUnaddressable: the $MFT's run list does not locate the record, which
+	// lies in a sparse run or past the runs (see [MFTRunCoverageError]), so
+	// nothing was read. err matches [ErrMFTEntryUnaddressable].
+	SkipUnaddressable SkipReason = "unaddressable"
+	// SkipCorruptRecord: the record was read but does not parse: it is blank
+	// ([ErrMFTEntryBlank]), marked BAAD ([ErrMFTEntryBAAD]), or its signature,
+	// header sizes or attributes are invalid.
+	SkipCorruptRecord SkipReason = "corrupt-record"
+	// SkipTornRecord: the record's update sequence check failed, which is how a
+	// write interrupted part way through a record looks. err matches
+	// [ErrUpdateSequence].
+	SkipTornRecord SkipReason = "torn-record"
+	// SkipPartialRecord: the record parsed, but its $ATTRIBUTE_LIST could not be
+	// resolved in full, so attributes held in its extension records are
+	// missing. err is its [MFTEntry.AttributeListError] and matches
+	// [ErrIncompleteAttributeList]. It is the one reason that still delivers the
+	// record, to the walk's callback right after OnSkip returns nil, holding
+	// what could be read.
+	SkipPartialRecord SkipReason = "partial-record"
+)
+
 // mftWalkBatch is a contiguous run of parsed records on its way to the callback.
 //
 // Records travel in batches rather than singly because per-record handoff does
@@ -45,7 +79,7 @@ type mftWalkBatch struct {
 
 // mftWalkEntry is one record within a batch. A record that failed to parse is
 // carried with its error so the delivering goroutine can apply the same
-// skip-or-stop rule the sequential walk uses.
+// deliver, report or refuse rule the sequential walk uses.
 type mftWalkEntry struct {
 	entryNum uint64
 	entry    *MFTEntry
@@ -76,9 +110,26 @@ func (v *Volume) EachMFTEntryContext(ctx context.Context, fn func(entryNum uint6
 // pool down, and returns that error. Cancelling ctx does the same and returns
 // the context's error.
 //
+// By default a record that cannot be read or parsed is passed over silently,
+// since a walk over a whole volume routinely meets free records that read as
+// blank. Set cfg.StopOnReadError to fail instead at the first live record the
+// walk cannot deliver whole, or cfg.OnSkip to be told of each one; both judge a
+// record live by the $MFT's own $BITMAP, so free records stay silent, and both
+// also visit the records the $MFT declares past the end of its run list (see
+// [MFTRunCoverageError]), so a live one there is reported as
+// [SkipUnaddressable] rather than never visited.
+//
 // The entries handed to fn come from the volume's cache and are shared with
 // every other caller. Treat them as read-only.
 func (v *Volume) WalkMFT(ctx context.Context, cfg WalkConfig, fn func(entryNum uint64, e *MFTEntry) error) error {
+	return v.walkMFT(ctx, cfg, nil, fn)
+}
+
+// walkMFT is WalkMFT for the walks built on it. pathOf, when not nil, gives the
+// path a parsed record is delivered under, for OnSkip to report.
+func (v *Volume) walkMFT(ctx context.Context, cfg WalkConfig, pathOf func(entryNum uint64) string,
+	fn func(entryNum uint64, e *MFTEntry) error,
+) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -87,38 +138,136 @@ func (v *Volume) WalkMFT(ctx context.Context, cfg WalkConfig, fn func(entryNum u
 	if err != nil {
 		return err
 	}
-	if count == 0 {
-		return nil
+
+	w := &mftWalk{cfg: cfg, pathOf: pathOf, fn: fn}
+	if w.guaranteed() {
+		// Loaded before anything is delivered: without it the walk can keep
+		// neither promise, and a caller should not have acted on part of a
+		// walk that then fails for a reason no record caused.
+		if w.bitmap, err = v.mftBitmap(); err != nil {
+			return err
+		}
 	}
 
-	normalized := cfg.normalize(count)
-	if !normalized.parallel() {
-		return v.walkMFTSequential(ctx, count, fn)
+	if count > 0 {
+		normalized := cfg.normalize(count)
+		if normalized.parallel() {
+			err = v.walkMFTParallel(ctx, count, normalized, w)
+		} else {
+			err = v.walkMFTSequential(ctx, count, w)
+		}
+		if err != nil {
+			return err
+		}
 	}
 
-	return v.walkMFTParallel(ctx, count, normalized, fn)
+	if w.guaranteed() {
+		return w.reportPastRuns(ctx, count, v.mftDeclared)
+	}
+	return nil
+}
+
+// mftWalk is one walk's rule for what fn sees and what is reported or refused
+// in its place. The sequential and parallel walks both deliver through it, so
+// they cannot disagree.
+type mftWalk struct {
+	cfg    WalkConfig
+	bitmap []byte                       // The $MFT $BITMAP; nil unless guaranteed
+	pathOf func(entryNum uint64) string // Path a parsed record is delivered under; nil for none
+	fn     func(entryNum uint64, e *MFTEntry) error
+}
+
+// guaranteed reports whether the walk must account for every live record.
+func (w *mftWalk) guaranteed() bool {
+	return w.cfg.StopOnReadError || w.cfg.OnSkip != nil
+}
+
+// deliver hands record entryNum to fn, or reports or refuses it instead. entry
+// is nil when err, the reason the record could not be had, is not.
+func (w *mftWalk) deliver(entryNum uint64, entry *MFTEntry, err error) error {
+	if err != nil {
+		// A closed volume ends the walk; anything else concerns one record.
+		if errors.Is(err, ErrVolumeClosed) {
+			return err
+		}
+		if !w.guaranteed() || !mftBitmapBit(w.bitmap, entryNum) {
+			return nil
+		}
+		return w.skip("", entryNum, skipReasonFor(err), err)
+	}
+
+	// A free record that parses, such as a deleted file, is delivered as it
+	// always was, whatever its $ATTRIBUTE_LIST: its extension records may long
+	// since have been reused.
+	if w.guaranteed() && mftBitmapBit(w.bitmap, entryNum) {
+		if listErr := entry.AttributeListError(); listErr != nil {
+			path := ""
+			if w.pathOf != nil {
+				path = w.pathOf(entryNum)
+			}
+			if err := w.skip(path, entryNum, SkipPartialRecord, listErr); err != nil {
+				return err
+			}
+		}
+	}
+
+	return w.fn(entryNum, entry)
+}
+
+// skip reports one live record the walk cannot deliver whole, or under
+// StopOnReadError fails the walk with err, which names the record.
+func (w *mftWalk) skip(path string, entryNum uint64, reason SkipReason, err error) error {
+	if w.cfg.StopOnReadError {
+		return err
+	}
+	return w.cfg.OnSkip(path, entryNum, reason, err)
+}
+
+// reportPastRuns reports the live records in [count, declared): those the $MFT
+// declares but its run list does not map, so no read reaches them. Without
+// this, a run list cut short hid them from every walk with nothing said.
+func (w *mftWalk) reportPastRuns(ctx context.Context, count, declared uint64) error {
+	for entryNum := count; entryNum < declared; entryNum++ {
+		if !mftBitmapBit(w.bitmap, entryNum) {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := w.skip("", entryNum, SkipUnaddressable, errMFTEntryPastRuns(entryNum)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// skipReasonFor classifies why a record could not be had. The order matters: a
+// record the run list does not locate was never read, and one that could not be
+// read was never parsed, so neither can be torn or corrupt.
+func skipReasonFor(err error) SkipReason {
+	var ioErr *IOError
+	switch {
+	case errors.Is(err, ErrMFTEntryUnaddressable):
+		return SkipUnaddressable
+	case errors.As(err, &ioErr):
+		return SkipReadError
+	case errors.Is(err, ErrUpdateSequence):
+		return SkipTornRecord
+	default:
+		return SkipCorruptRecord
+	}
 }
 
 // walkMFTSequential is the reference implementation. The parallel walk must
 // produce the same sequence this does.
-func (v *Volume) walkMFTSequential(ctx context.Context, count uint64,
-	fn func(entryNum uint64, e *MFTEntry) error,
-) error {
+func (v *Volume) walkMFTSequential(ctx context.Context, count uint64, w *mftWalk) error {
 	for entryNum := uint64(0); entryNum < count; entryNum++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 
 		entry, err := v.GetMFTEntry(entryNum)
-		if err != nil {
-			// A closed volume is fatal; an unparsable record is not.
-			if errors.Is(err, ErrVolumeClosed) {
-				return err
-			}
-			continue
-		}
-
-		if err := fn(entryNum, entry); err != nil {
+		if err := w.deliver(entryNum, entry, err); err != nil {
 			return err
 		}
 	}
@@ -133,9 +282,7 @@ func (v *Volume) walkMFTSequential(ctx context.Context, count uint64,
 // reordering and invoking the callback. Workers are bounded by the
 // configuration, every goroutine is joined before returning, and cancelling the
 // context unblocks all of them.
-func (v *Volume) walkMFTParallel(ctx context.Context, count uint64, cfg WalkConfig,
-	fn func(entryNum uint64, e *MFTEntry) error,
-) error {
+func (v *Volume) walkMFTParallel(ctx context.Context, count uint64, cfg WalkConfig, w *mftWalk) error {
 	// Cancelling this on the way out is what guarantees no worker outlives the
 	// call, whether the walk finished, the callback failed, or the caller's
 	// context was cancelled.
@@ -211,7 +358,7 @@ func (v *Volume) walkMFTParallel(ctx context.Context, count uint64, cfg WalkConf
 		close(results)
 	}()
 
-	err := deliverInOrder(ctx, results, count, batchSize, fn)
+	err := deliverInOrder(ctx, results, count, batchSize, w.deliver)
 
 	// Unblock anything still parked on a send, then join before returning so no
 	// goroutine outlives the call.
@@ -225,14 +372,14 @@ func (v *Volume) walkMFTParallel(ctx context.Context, count uint64, cfg WalkConf
 	return err
 }
 
-// deliverInOrder feeds batches to fn in ascending entry order.
+// deliverInOrder feeds batches to deliver in ascending entry order.
 //
 // Workers finish out of order, so a batch that arrives early is held until every
 // earlier one has been delivered. The buffer is bounded by the results channel:
 // a worker cannot run more than a queue's depth ahead, so the records held back
 // stay proportional to the pool rather than to the volume.
 func deliverInOrder(ctx context.Context, results <-chan mftWalkBatch, count, batchSize uint64,
-	fn func(entryNum uint64, e *MFTEntry) error,
+	deliver func(entryNum uint64, entry *MFTEntry, err error) error,
 ) error {
 	pending := make(map[uint64]mftWalkBatch)
 	next := uint64(0)
@@ -254,16 +401,7 @@ func deliverInOrder(ctx context.Context, results <-chan mftWalkBatch, count, bat
 			next += batchSize
 
 			for _, item := range ready.entries {
-				if item.err != nil {
-					// A closed volume is fatal; an unparsable record is skipped,
-					// the same as in the sequential walk.
-					if errors.Is(item.err, ErrVolumeClosed) {
-						return item.err
-					}
-					continue
-				}
-
-				if err := fn(item.entryNum, item.entry); err != nil {
+				if err := deliver(item.entryNum, item.entry, item.err); err != nil {
 					return err
 				}
 			}

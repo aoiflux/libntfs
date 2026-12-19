@@ -52,6 +52,8 @@ type MFTEntry struct {
 	// Parsed data (not from disk)
 	UpdateSeqArray []uint16     // Update sequence array
 	Attributes     []*Attribute // List of attributes
+
+	attrListErr error // Why $ATTRIBUTE_LIST was not merged in full; see AttributeListError
 }
 
 // MFT entry flags
