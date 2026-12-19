@@ -3,6 +3,7 @@ package libntfs
 import (
 	"fmt"
 	"io"
+	"math/bits"
 )
 
 // Everything in this library that can modify a volume lives in this file, and
@@ -160,6 +161,14 @@ func (v *Volume) writeAtSectorAligned(p []byte, offset, sectorSize int64) (int, 
 // This method performs in-place overwrites only. It does not allocate clusters,
 // update metadata, or support sparse/compressed/encrypted streams. It requires a
 // writable volume; see [Volume.WriteAt] for what that means.
+//
+// Every run the write covers is checked before any byte is written, so a write
+// that cannot be done whole changes nothing. It is refused with an error
+// matching [ErrInvalidCluster] when a run reaches past the volume, whose bytes
+// there belong to whatever follows it on the disk; [ErrInvalidDataRun] for a
+// negative start cluster or a run length that overflows; [ErrStreamUnaddressable]
+// when the runs end before the write does; and [ErrWriteUnsupported] for a
+// sparse run. An I/O error part way can still leave the earlier runs written.
 func (v *Volume) WriteDataRuns(runs []DataRun, offset int64, buf []byte) (int, error) {
 	if len(buf) == 0 {
 		return 0, nil
@@ -172,68 +181,80 @@ func (v *Volume) WriteDataRuns(runs []DataRun, offset int64, buf []byte) (int, e
 		return 0, err
 	}
 
-	bytesWritten := 0
-	offsetU := uint64(offset)
-	currentOffset := uint64(0)
+	extents, err := v.writeExtents(runs, uint64(offset), uint64(len(buf)))
+	if err != nil {
+		return 0, err
+	}
 
+	written := 0
+	for _, extent := range extents {
+		part := buf[written : written+int(extent.length)]
+		n, err := v.writeAtVolume(part, int64(extent.volumeOffset))
+		written += n
+		if err != nil {
+			return written, err
+		}
+		if n != len(part) {
+			return written, io.ErrShortWrite
+		}
+	}
+
+	return written, nil
+}
+
+// writeExtent is one stretch of a write, placed on the volume.
+type writeExtent struct {
+	volumeOffset uint64
+	length       uint64
+}
+
+// writeExtents places length bytes of a stream, from offset, on the volume
+// through runs, or says why they cannot all be placed. It is the whole check
+// WriteDataRuns makes before writing, so nothing is written for a write that
+// would fail part way through its runs.
+func (v *Volume) writeExtents(runs []DataRun, offset, length uint64) ([]writeExtent, error) {
+	end, carry := bits.Add64(offset, length, 0)
+	if carry != 0 {
+		return nil, fmt.Errorf("%w: a %d byte write at %d overflows the stream's offsets", ErrInvalidOffset, length, offset)
+	}
+
+	var extents []writeExtent
+	var runStart uint64
 	for _, run := range runs {
-		runBytes := run.LengthClusters * uint64(v.bytesPerCluster)
-
-		// Skip runs before our offset.
-		if currentOffset+runBytes <= offsetU {
-			currentOffset += runBytes
+		if runStart >= end {
+			break
+		}
+		hi, runBytes := bits.Mul64(run.LengthClusters, uint64(v.bytesPerCluster))
+		runEnd, carry := bits.Add64(runStart, runBytes, 0)
+		if hi != 0 || carry != 0 {
+			return nil, fmt.Errorf("%w: a run of %d clusters at stream offset %d overflows the stream's offsets",
+				ErrInvalidDataRun, run.LengthClusters, runStart)
+		}
+		if runEnd <= offset {
+			runStart = runEnd
 			continue
 		}
 
-		// Calculate write position within this run.
-		offsetInRun := uint64(0)
-		if offsetU > currentOffset {
-			offsetInRun = offsetU - currentOffset
+		from := max(offset, runStart)
+		part := min(end, runEnd) - from
+		switch {
+		case run.IsSparse:
+			return nil, fmt.Errorf("%w: %w at stream offset %d", ErrWriteUnsupported, ErrSparseData, from)
+		case run.StartCluster < 0:
+			return nil, fmt.Errorf("%w: negative start cluster %d", ErrInvalidDataRun, run.StartCluster)
 		}
-
-		bytesToWrite := uint64(len(buf) - bytesWritten)
-		bytesAvailable := runBytes - offsetInRun
-		if bytesToWrite > bytesAvailable {
-			bytesToWrite = bytesAvailable
+		start, inside := v.bytesInVolume(run.StartCluster, from-runStart, part)
+		if inside < part {
+			return nil, v.runOutsideVolumeError(run)
 		}
-
-		writeLen := int(bytesToWrite)
-
-		if run.IsSparse {
-			return bytesWritten, fmt.Errorf("%w: %v", ErrWriteUnsupported, ErrSparseData)
-		}
-
-		if run.StartCluster < 0 {
-			return bytesWritten, fmt.Errorf("%w: negative start cluster %d", ErrInvalidDataRun, run.StartCluster)
-		}
-
-		cluster := uint64(run.StartCluster)
-		clusterOffset := cluster * uint64(v.bytesPerCluster)
-		writeOffset := int64(clusterOffset + offsetInRun)
-
-		// writeOffset came from raw cluster arithmetic, so it is volume-relative.
-		n, err := v.writeAtVolume(buf[bytesWritten:bytesWritten+writeLen], writeOffset)
-		bytesWritten += n
-		if err != nil {
-			return bytesWritten, err
-		}
-
-		if n != writeLen {
-			return bytesWritten, io.ErrShortWrite
-		}
-
-		currentOffset += runBytes
-
-		if bytesWritten >= len(buf) {
-			break
-		}
+		extents = append(extents, writeExtent{volumeOffset: start, length: part})
+		runStart = runEnd
 	}
 
-	if bytesWritten < len(buf) {
-		return bytesWritten, io.EOF
+	if runStart < end {
+		return nil, fmt.Errorf("%w: the write ends at %d and the runs at %d", ErrStreamUnaddressable, end, runStart)
 	}
-
-	return bytesWritten, nil
+	return extents, nil
 }
 
 // Write writes len(p) bytes to the file at the current file offset.
@@ -250,9 +271,14 @@ func (f *File) Write(p []byte) (int, error) {
 // WriteAt writes len(p) bytes to the file starting at the logical file offset.
 //
 // Current write support is intentionally narrow to avoid unsafe NTFS metadata edits:
-// - Requires a writable volume; a read-only one returns [ErrReadOnlyMode]
-// - Refuses sparse, compressed, and encrypted streams
-// - Does not extend file size
+//   - Requires a writable volume; a read-only one returns [ErrReadOnlyMode]
+//   - Refuses sparse, compressed, and encrypted streams
+//   - Refuses the unnamed stream of a file whose content is not in it, as
+//     [File.ReadSupport] reports one, with an error that also matches why
+//   - Does not extend file size, and refuses a write past the valid data length
+//     (InitializedSize), since Windows reads the bytes there as zero
+//   - Writes nothing when a run it would write through is refused; see
+//     [Volume.WriteDataRuns]
 //
 // Non-resident streams are written directly to their clusters. Resident streams,
 // whose content lives inside the MFT record, are patched by rewriting that record
@@ -274,6 +300,13 @@ func (f *File) WriteAt(p []byte, offset int64) (int, error) {
 
 	if offset < 0 {
 		return 0, ErrInvalidOffset
+	}
+
+	// A stream that is not the file's content takes no write: the bytes
+	// would land where nothing reads them as the content. A file whose stream
+	// is lost has nowhere to put them, and is told why.
+	if err := f.content.blockingError(); err != nil {
+		return 0, fmt.Errorf("%w: %w", ErrWriteUnsupported, err)
 	}
 
 	if f.dataAttr == nil {
@@ -311,6 +344,13 @@ func (f *File) WriteAt(p []byte, offset int64) (int, error) {
 
 	if bytesToWrite <= 0 {
 		return 0, io.EOF
+	}
+
+	// Windows reads every byte past the valid data length as zero, so bytes
+	// written there would never read back; making them count means raising
+	// that length, a metadata update this write does not make.
+	if end, valid := uint64(offset)+uint64(bytesToWrite), f.validDataLength(); end > valid {
+		return 0, fmt.Errorf("%w: the write ends at %d, past the valid data length %d", ErrWriteUnsupported, end, valid)
 	}
 
 	n, err := f.volume.WriteDataRuns(f.dataAttr.NonResident.DataRuns, offset, p[:bytesToWrite])

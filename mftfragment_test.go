@@ -84,9 +84,13 @@ func mftBitmapAttr(attrID uint16, entries ...uint64) []byte {
 
 // testStandardInfoAttr builds a $STANDARD_INFORMATION with a fixed stamp.
 func testStandardInfoAttr() []byte {
+	return buildResidentAttr(AttrTypeStandardInfo, 0, testStandardInfoValue())
+}
+
+// testStandardInfoValue is testStandardInfoAttr's value.
+func testStandardInfoValue() []byte {
 	stamp := time.Date(2024, 5, 6, 7, 8, 9, 0, time.UTC)
-	return buildResidentAttr(AttrTypeStandardInfo, 0, buildStandardInfoAttrValue(
-		stamp, stamp, stamp, stamp, FileAttrArchive, 0))
+	return buildStandardInfoAttrValue(stamp, stamp, stamp, stamp, FileAttrArchive, 0)
 }
 
 // splitMFTRecord builds record 0 of a $MFT whose second $DATA extent sits in
@@ -116,7 +120,13 @@ func splitMFTRecord(t testing.TB, ext uint64, inUse ...uint64) []byte {
 // $DATA extent.
 func splitMFTExtension(t testing.TB) []byte {
 	t.Helper()
-	return testRawMFTRecord(t, 1, MFTFlagInUse, MakeFileReference(MFTEntryMFT, 1),
+	return splitMFTExtensionOf(t, MakeFileReference(MFTEntryMFT, 1))
+}
+
+// splitMFTExtensionOf is splitMFTExtension naming baseRef as its base record.
+func splitMFTExtensionOf(t testing.TB, baseRef uint64) []byte {
+	t.Helper()
+	return testRawMFTRecord(t, 1, MFTFlagInUse, baseRef,
 		buildMFTDataExtent(t, 0, 1, 1, splitMFTRuns()[1:], 0, 0))
 }
 
@@ -290,6 +300,34 @@ func TestSplitMFTUnreachableExtensionIsReported(t *testing.T) {
 		t.Errorf("GetMFTEntry(%d) = %v, want ErrMFTEntryUnaddressable", mftFarFile, err)
 	}
 
+	requireStrictRefusal(t, image, "mft-coverage")
+}
+
+// TestSplitMFTForeignExtensionIsReported covers NTFS-W15 at the $MFT itself:
+// record 0's $ATTRIBUTE_LIST places the second $DATA extent in a record whose
+// header names another file as its base. Up to v0.3.6 its runs were merged all
+// the same, so every record past the first extent was read from wherever
+// another file's runs pointed, and nothing was reported.
+func TestSplitMFTForeignExtensionIsReported(t *testing.T) {
+	const ext = 2
+	image := buildLaidOutMFTImage(t, splitMFTRuns(),
+		splitMFTRecord(t, ext, MFTEntryMFT, ext, MFTEntryRoot, mftFarFile),
+		map[uint64][]byte{
+			ext:          splitMFTExtensionOf(t, MakeFileReference(MFTEntryRoot, MFTEntryRoot)),
+			MFTEntryRoot: testRootRecord(t),
+			mftFarFile:   testFileRecord(t, "far.txt"),
+		})
+
+	vol, err := Open(&mockReaderAt{data: image})
+	if err != nil {
+		t.Fatalf("tolerant Open refused the volume: %v", err)
+	}
+	defer vol.Close()
+
+	requireCoverageError(t, vol.MFTDataRunsError(), 4, 8)
+	if err := vol.MFTDataRunsError(); !errors.Is(err, ErrForeignExtensionRecord) {
+		t.Errorf("MFTDataRunsError = %v, want it to say the extension record is another file's", err)
+	}
 	requireStrictRefusal(t, image, "mft-coverage")
 }
 

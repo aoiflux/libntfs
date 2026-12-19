@@ -683,8 +683,10 @@ func TestCorpusLogTableDumps(t *testing.T) {
 // guarantees cost a healthy one nothing. The $MFT run list covers what it
 // declares, a StopOnReadError walk succeeds, OnSkip is never called, and both
 // deliver exactly what the default walk does. The fixtures prove the $MFT
-// $BITMAP rule only on images the tests build; this is where it meets
-// Windows's own layout, such as reserved records the bitmap marks in use.
+// $BITMAP rule, the rule that a live file has a usable $STANDARD_INFORMATION,
+// and the rule that its fragment map places the whole stream inside the
+// volume, only on images the tests build; this is where they meet Windows's own
+// layout, such as reserved records the bitmap marks in use.
 func TestCorpusStrictWalkIsClean(t *testing.T) {
 	vol := openCorpus(t)
 
@@ -734,7 +736,49 @@ func TestCorpusStrictWalkIsClean(t *testing.T) {
 		t.Fatalf("StopOnReadError WalkFiles on a healthy volume: %v", err)
 	}
 
+	if _, err := vol.ReportWithConfig(context.Background(), WalkConfig{Workers: WorkersAuto, StopOnReadError: true}); err != nil {
+		t.Fatalf("StopOnReadError report on a healthy volume: %v", err)
+	}
+
 	t.Logf("%d records walked, none skipped", len(plain))
+}
+
+// corpusHardLinks is how many hard links testdata/make_corpus.ps1 gives
+// /hardlinks/original.txt, enough long names to outgrow one MFT record.
+const corpusHardLinks = 24
+
+// TestCorpusAttributeListResolves checks NTFS-W15 against records Windows
+// wrote. A file whose names outgrew its record keeps them in extension
+// records, and every one must name the file back, sequence number included, or
+// the merge would drop them and a strict walk would refuse a healthy file.
+// The fixtures prove the rule only on records the tests build.
+func TestCorpusAttributeListResolves(t *testing.T) {
+	requireFixtureCorpus(t)
+
+	vol := openCorpus(t)
+
+	file, err := vol.OpenPath("/hardlinks/original.txt")
+	if err != nil {
+		t.Fatalf("opening /hardlinks/original.txt failed: %v", err)
+	}
+	entry := file.entry
+	if entry.FindAttribute(AttrTypeAttributeList, "") == nil {
+		t.Fatalf("record %d has no $ATTRIBUTE_LIST, so the rule goes unchecked: regenerate %s with testdata\\make_corpus.ps1",
+			entry.RecordNumber, corpusPath)
+	}
+	if err := entry.AttributeListError(); err != nil {
+		t.Fatalf("AttributeListError on a healthy file: %v", err)
+	}
+
+	names, err := entry.FileNames()
+	if err != nil {
+		t.Fatalf("FileNames: %v", err)
+	}
+	// 8.3 names, where the volume makes them, add to the count.
+	if len(names) < corpusHardLinks+1 {
+		t.Fatalf("record %d holds %d names, want at least %d: one per hard link and the original",
+			entry.RecordNumber, len(names), corpusHardLinks+1)
+	}
 }
 
 // TestCorpusReportIsComplete walks the whole volume, which exercises every

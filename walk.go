@@ -3,6 +3,7 @@ package libntfs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 )
 
@@ -29,41 +30,63 @@ import (
 // walk on the calling goroutine with no goroutines started and no channels
 // allocated.
 
-// SkipReason names why a walk did not deliver a live MFT record whole; see
-// WalkConfig.OnSkip. The type, and SkipReadError's value, are those of libfat
-// and libxfat, so a caller of all three maps them once. A caller should treat a
-// reason it does not know as damage, since later releases may add reasons.
+// SkipReason names why a walk did not deliver something it should have: a live
+// MFT record (WalkConfig.OnSkip), a stretch of the change journal
+// (USNWalkConfig.OnSkip), or a security descriptor $Secure:$SII lists
+// (SecurityWalkConfig.OnSkip). The type, and SkipReadError's value, are those
+// of libfat and libxfat, so a caller of all three maps them once. A caller
+// should treat a reason it does not know as damage, since later releases may
+// add reasons.
 //
 // There is no reason for a record visited twice. An MFT walk visits each record
 // once, and a file with several hard links is one record holding several
-// $FILE_NAMEs, so it is delivered once.
+// $FILE_NAMEs, so it is delivered once. A journal walk reads each byte once,
+// and a $Secure walk visits each security ID once.
 type SkipReason string
 
 const (
-	// SkipReadError: the record's bytes could not be read. err matches *IOError.
+	// SkipReadError: the bytes could not be read. err matches *IOError.
 	SkipReadError SkipReason = "read-error"
-	// SkipUnaddressable: the $MFT's run list does not locate the record, which
-	// lies in a sparse run or past the runs (see [MFTRunCoverageError]), so
-	// nothing was read. err matches [ErrMFTEntryUnaddressable].
+	// SkipUnaddressable: the run list does not locate the bytes on this volume,
+	// so nothing was read. For an MFT record, it lies in a sparse run, past the
+	// $MFT's runs (see [MFTRunCoverageError]) or outside the volume, and err
+	// matches [ErrMFTEntryUnaddressable]. For a stream, its runs end before the
+	// size it declares and err matches [ErrStreamUnaddressable], or a run places
+	// part of it outside the volume and err matches [ErrInvalidCluster].
 	SkipUnaddressable SkipReason = "unaddressable"
-	// SkipCorruptRecord: the record was read but does not parse: it is blank
-	// ([ErrMFTEntryBlank]), marked BAAD ([ErrMFTEntryBAAD]), or its signature,
-	// header sizes or attributes are invalid. [Volume.WalkFiles] and
+	// SkipCorruptRecord: the record was read but does not parse. An MFT record
+	// is blank ([ErrMFTEntryBlank]), marked BAAD ([ErrMFTEntryBAAD]), or its
+	// signature, header sizes or attributes are invalid. [Volume.WalkFiles] and
 	// [Volume.ReportWithConfig], which file each record under its name, also
 	// report a record one of whose $FILE_NAMEs does not parse, since any path
 	// they gave it would be a guess; err then matches [ErrInvalidAttribute].
-	// [Volume.WalkMFT] reads no names and delivers such a record.
+	// [Volume.WalkMFT] reads no names and delivers such a record. In the change
+	// journal, bytes that are not padding do not parse as a record, and err
+	// matches [ErrInvalidUSNRecord]. In $Secure, the $SDS entry $SII points at
+	// was read but does not hold that ID's descriptor, and err matches
+	// [ErrInvalidSecurityDescriptor].
 	SkipCorruptRecord SkipReason = "corrupt-record"
+	// SkipTruncatedRecord: a record starts, but the stream ends before it does.
+	// Only a stream walk reports it, since an MFT record has a fixed size. err
+	// matches io.ErrUnexpectedEOF.
+	SkipTruncatedRecord SkipReason = "truncated-record"
 	// SkipTornRecord: the record's update sequence check failed, which is how a
 	// write interrupted part way through a record looks. err matches
 	// [ErrUpdateSequence].
 	SkipTornRecord SkipReason = "torn-record"
-	// SkipPartialRecord: the record parsed, but its $ATTRIBUTE_LIST could not be
-	// resolved in full, so attributes held in its extension records are
-	// missing. err is its [MFTEntry.AttributeListError] and matches
-	// [ErrIncompleteAttributeList]. It is the one reason that still delivers the
-	// record, to the walk's callback right after OnSkip returns nil, holding
-	// what could be read.
+	// SkipPartialRecord: the record parsed, but part of it is lost. Its
+	// $ATTRIBUTE_LIST could not be resolved in full, so attributes held in its
+	// extension records are missing, and err is its
+	// [MFTEntry.AttributeListError], matching [ErrIncompleteAttributeList]. Or
+	// it is a file, in use by its own header and not an extension record, whose
+	// $STANDARD_INFORMATION is missing or does not parse, so it has no
+	// timestamps or file attributes, and err matches
+	// [ErrInvalidStandardInformation]. Or, in a report, which lists each file's
+	// fragments, it is a file whose fragment map is not whole, and err matches
+	// [ErrIncompleteFragments]. When more than one is lost the one err matches
+	// each. It is the one reason that still delivers the record, to the walk's
+	// callback right after OnSkip returns nil, holding what could be read; a
+	// report lists the fragments the run list gives.
 	SkipPartialRecord SkipReason = "partial-record"
 )
 
@@ -121,17 +144,38 @@ func (v *Volume) EachMFTEntryContext(ctx context.Context, fn func(entryNum uint6
 // record live by the $MFT's own $BITMAP, so free records stay silent, and both
 // also visit the records the $MFT declares past the end of its run list (see
 // [MFTRunCoverageError]), so a live one there is reported as
-// [SkipUnaddressable] rather than never visited.
+// [SkipUnaddressable] rather than never visited. A record delivered whole holds
+// every attribute its $ATTRIBUTE_LIST names and, for a file, a usable
+// $STANDARD_INFORMATION; one that parsed without them is [SkipPartialRecord].
 //
 // The entries handed to fn come from the volume's cache and are shared with
 // every other caller. Treat them as read-only.
 func (v *Volume) WalkMFT(ctx context.Context, cfg WalkConfig, fn func(entryNum uint64, e *MFTEntry) error) error {
-	return v.walkMFT(ctx, cfg, nil, fn)
+	return v.walkMFT(ctx, cfg, mftWalkView{toCaller: true}, fn)
 }
 
-// walkMFT is WalkMFT for the walks built on it. pathOf, when not nil, gives the
-// path a parsed record is delivered under, for OnSkip to report.
-func (v *Volume) walkMFT(ctx context.Context, cfg WalkConfig, pathOf func(entryNum uint64) string,
+// mftWalkView is what a walk hands on with each record, which decides what else
+// it must account for.
+type mftWalkView struct {
+	// pathOf gives the path a parsed record is delivered under, and is nil for
+	// a walk that delivers no paths. A walk that does needs every record's
+	// names, so it also counts a lost $FILE_NAME as damage.
+	pathOf func(entryNum uint64) string
+	// toCaller is set when the records reach the library's caller, who may
+	// read any part of them, so a live file whose $STANDARD_INFORMATION is lost
+	// is reported partial rather than read as having no timestamps. The
+	// library's own walks read only the attributes they look for, and a lost
+	// $STANDARD_INFORMATION hides nothing from them.
+	toCaller bool
+	// fragmentsLost is set by a walk that maps each file onto the volume for
+	// its caller, as a report does, and says why that map of a live file is not
+	// whole, or nil when it is. A walk handing over the record alone leaves it
+	// nil: a caller mapping the file is told by Fragments itself.
+	fragmentsLost func(entryNum uint64, entry *MFTEntry) error
+}
+
+// walkMFT is WalkMFT for the walks built on it, with what each hands on.
+func (v *Volume) walkMFT(ctx context.Context, cfg WalkConfig, view mftWalkView,
 	fn func(entryNum uint64, e *MFTEntry) error,
 ) error {
 	if ctx == nil {
@@ -143,7 +187,7 @@ func (v *Volume) walkMFT(ctx context.Context, cfg WalkConfig, pathOf func(entryN
 		return err
 	}
 
-	w := &mftWalk{cfg: cfg, pathOf: pathOf, fn: fn}
+	w := &mftWalk{cfg: cfg, view: view, fn: fn}
 	if w.guaranteed() {
 		// Loaded before anything is delivered: without it the walk can keep
 		// neither promise, and a caller should not have acted on part of a
@@ -177,10 +221,7 @@ func (v *Volume) walkMFT(ctx context.Context, cfg WalkConfig, pathOf func(entryN
 type mftWalk struct {
 	cfg    WalkConfig
 	bitmap []byte // The $MFT $BITMAP; nil unless guaranteed
-	// pathOf gives the path a parsed record is delivered under, and is nil for
-	// a walk that delivers no paths. A walk that does needs every record's
-	// names, so it also counts a lost $FILE_NAME as damage.
-	pathOf func(entryNum uint64) string
+	view   mftWalkView
 	fn     func(entryNum uint64, e *MFTEntry) error
 }
 
@@ -207,23 +248,92 @@ func (w *mftWalk) deliver(entryNum uint64, entry *MFTEntry, err error) error {
 	// always was, whatever its names or $ATTRIBUTE_LIST: its extension records
 	// may long since have been reused.
 	if w.guaranteed() && mftBitmapBit(w.bitmap, entryNum) {
-		if w.pathOf != nil {
+		if w.view.pathOf != nil {
 			if nameErr := fileNameError(entry); nameErr != nil {
 				return w.skip("", entryNum, SkipCorruptRecord, wrapMFTError(entryNum, "parse file name", nameErr))
 			}
 		}
-		if listErr := entry.AttributeListError(); listErr != nil {
+		if lost := w.partLost(entryNum, entry); lost != nil {
 			path := ""
-			if w.pathOf != nil {
-				path = w.pathOf(entryNum)
+			if w.view.pathOf != nil {
+				path = w.view.pathOf(entryNum)
 			}
-			if err := w.skip(path, entryNum, SkipPartialRecord, listErr); err != nil {
+			if err := w.skip(path, entryNum, SkipPartialRecord, lost); err != nil {
 				return err
 			}
 		}
 	}
 
 	return w.fn(entryNum, entry)
+}
+
+// partLost is why live record entryNum parsed but is not whole, or nil when it
+// is: its $ATTRIBUTE_LIST could not be resolved in full, or, in a walk handing
+// it to the caller, it is a file without a usable $STANDARD_INFORMATION, one
+// that lost its unnamed $DATA ([ErrDataStreamLost]), or one whose fragment map
+// the walk lists and is not whole. The record is
+// reported once, so when more than one part is lost the one *MFTError carries
+// them all.
+func (w *mftWalk) partLost(entryNum uint64, entry *MFTEntry) error {
+	listErr := entry.AttributeListError()
+	if !w.view.toCaller {
+		return listErr
+	}
+
+	type lostPart struct {
+		op  string
+		err error
+	}
+	var parts []lostPart
+	if err := standardInformationLost(entry); err != nil {
+		parts = append(parts, lostPart{"read $STANDARD_INFORMATION", err})
+	}
+	// A stream the $ATTRIBUTE_LIST may have held is the list's loss, which
+	// listErr already reports.
+	if listErr == nil && holdsFile(entry) {
+		if err := dataStreamLost(entry); err != nil {
+			parts = append(parts, lostPart{"find $DATA", err})
+		}
+	}
+	if w.view.fragmentsLost != nil && holdsFile(entry) {
+		if err := w.view.fragmentsLost(entryNum, entry); err != nil {
+			parts = append(parts, lostPart{"map $DATA", err})
+		}
+	}
+
+	switch {
+	case len(parts) == 0:
+		return listErr
+	case len(parts) == 1 && listErr == nil:
+		return wrapMFTError(entryNum, parts[0].op, parts[0].err)
+	}
+	errs := []error{listErr} // errors.Join drops it when nil
+	for _, part := range parts {
+		errs = append(errs, fmt.Errorf("%s: %w", part.op, part.err))
+	}
+	return wrapMFTError(entryNum, "read record", errors.Join(errs...))
+}
+
+// holdsFile reports whether entry holds a file or directory: its own header
+// marks it in use and it is a base record. An extension record holds part of
+// one, and a record whose own header says it is free holds none, whatever the
+// $MFT $BITMAP says.
+func holdsFile(entry *MFTEntry) bool {
+	return entry.IsInUse() && entry.BaseRecordRef == 0
+}
+
+// standardInformationLost is why entry, a file, has no usable
+// $STANDARD_INFORMATION, or nil when it has one or is no file. Every file's
+// base record carries one, so a missing one is lost, not absent.
+func standardInformationLost(entry *MFTEntry) error {
+	if !holdsFile(entry) {
+		return nil
+	}
+	_, err := entry.GetStandardInformation()
+	if errors.Is(err, ErrAttributeNotFound) {
+		return fmt.Errorf("%w: the file has none", ErrInvalidStandardInformation)
+	}
+	return err
 }
 
 // skip reports one live record the walk cannot deliver whole, or under

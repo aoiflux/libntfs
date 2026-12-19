@@ -447,6 +447,7 @@ func newWalkTestVolume(t testing.TB, records int) *Volume {
 	return &Volume{
 		reader:          &mockReaderAt{data: disk},
 		bytesPerCluster: clusterSize,
+		clusterCount:    uint64(len(disk)) / clusterSize,
 		mftRecordSize:   recordSize,
 		mftDataRuns:     []DataRun{{StartCluster: mftCluster, LengthClusters: uint64(clusters)}},
 		mftDataRunEnds:  []uint64{uint64(clusters) * clusterSize},

@@ -371,7 +371,7 @@ func TestWOFStreamsAgreeWithReadSupport(t *testing.T) {
 		t.Fatalf("GetMFTEntry failed: %v", err)
 	}
 
-	streams := fixture.vol.streamsFromEntry(fixture.wofEntry, entry, fixture.vol.resolveWOF(entry))
+	streams := fixture.vol.streamsFromEntry(fixture.wofEntry, entry, fixture.vol.resolveContent(entry))
 	if len(streams) != 2 {
 		t.Fatalf("entry has %d streams, want 2", len(streams))
 	}

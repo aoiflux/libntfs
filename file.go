@@ -1,6 +1,7 @@
 package libntfs
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -23,12 +24,12 @@ type File struct {
 	size     uint64
 	dataAttr *Attribute // Primary $DATA attribute
 
-	// wof records a Windows Overlay Filter reparse point on this entry, and is
-	// nil for every file that has none. It is resolved where the File is built
-	// rather than per read, and it is set only on a handle that reads the
-	// unnamed stream: the WofCompressedData stream holds the compressed bytes
-	// and has to stay readable. See wof.go.
-	wof *wofState
+	// content says why this handle's stream is not the file's content, and is
+	// nil when it is. It is resolved where the File is built rather than per
+	// read, and it is set only on a handle that reads the unnamed stream: a WOF
+	// file's WofCompressedData stream holds the compressed bytes and has to stay
+	// readable. See content.go.
+	content *contentState
 
 	readMu  sync.Mutex
 	readPos int64
@@ -52,6 +53,13 @@ type FileReadSupport struct {
 	// content is compressed in the WofCompressedData stream, so the stream this
 	// describes is not the file's content and reading it would yield zeros.
 	WOFCompressed bool `json:"wof_compressed"`
+
+	// ContentElsewhere marks the unnamed $DATA stream of a file whose content
+	// is not all in it: a deduplicated, HSM or Single Instance Storage file, or
+	// a placeholder whose content is not all present. BlockingError then
+	// matches [ErrContentElsewhere]. It is omitted from JSON when false, so a
+	// report of a volume with no such file is unchanged.
+	ContentElsewhere bool `json:"content_elsewhere,omitempty"`
 
 	Readable      bool  `json:"readable"`
 	BlockingError error `json:"-"`
@@ -335,35 +343,83 @@ func runListBytes(runs []DataRun, bytesPerCluster uint32) (uint64, bool) {
 	return total, true
 }
 
-func (v *Volume) ensureMFTParentMap() {
+// runsReach reports how many bytes from the start of a stream runs map,
+// counting no further than end. A run whose length overflows the stream's
+// offsets before end is reached is an error matching ErrInvalidDataRun.
+func runsReach(runs []DataRun, bytesPerCluster uint32, end uint64) (uint64, error) {
+	var reach uint64
+	for _, run := range runs {
+		if reach >= end {
+			break
+		}
+		hi, runBytes := bits.Mul64(run.LengthClusters, uint64(bytesPerCluster))
+		next, carry := bits.Add64(reach, runBytes, 0)
+		if hi != 0 || carry != 0 {
+			return reach, fmt.Errorf("%w: a run of %d clusters at stream offset %d overflows the stream's offsets",
+				ErrInvalidDataRun, run.LengthClusters, reach)
+		}
+		reach = next
+	}
+	return min(reach, end), nil
+}
+
+// ensureMFTParentMap builds, once per volume, the map the parent-link fallback
+// reads: for each directory, the records whose $FILE_NAMEs name it. It returns
+// why a listing built from it may still be short.
+//
+// A record the $MFT $BITMAP marks in use may name any directory as its parent,
+// so one the walk cannot deliver whole, or whose $FILE_NAMEs do not all parse,
+// leaves every fallback listing incomplete. A free record that does not parse
+// is free space, not a loss. Without a usable bitmap the two cannot be told
+// apart, so the map is still built and the bitmap's error is what is returned.
+func (v *Volume) ensureMFTParentMap() error {
 	v.mftParentMapMu.RLock()
 	if v.mftParentMapInit {
+		loss := v.mftParentLoss
 		v.mftParentMapMu.RUnlock()
-		return
+		return loss
 	}
 	v.mftParentMapMu.RUnlock()
 
 	v.mftParentMapMu.Lock()
 	defer v.mftParentMapMu.Unlock()
 	if v.mftParentMapInit {
-		return
+		return v.mftParentLoss
+	}
+
+	bits, bitmapErr := v.mftBitmap()
+	if errors.Is(bitmapErr, ErrVolumeClosed) {
+		return bitmapErr
+	}
+
+	var lost int
+	var firstLost error
+	noteLost := func(err error) {
+		lost++
+		if firstLost == nil {
+			firstLost = err
+		}
+	}
+	cfg := WalkConfig{}
+	if bitmapErr == nil {
+		cfg.OnSkip = func(_ string, _ uint64, _ SkipReason, err error) error {
+			noteLost(err)
+			return nil
+		}
 	}
 
 	parentMap := make(map[uint64]map[uint16][]IndexEntry)
-	maxEntries := v.maxMFTEntries()
-
-	for entryNum := uint64(0); entryNum < maxEntries; entryNum++ {
-		entry, err := v.GetMFTEntry(entryNum)
-		if err != nil {
-			continue
+	// The walk delivers from one goroutine in entry order, so the map needs no
+	// synchronisation of its own. It reads names only, so it is not told of a
+	// lost $STANDARD_INFORMATION.
+	err := v.walkMFT(context.Background(), cfg, mftWalkView{}, func(entryNum uint64, entry *MFTEntry) error {
+		if bits != nil && mftBitmapBit(bits, entryNum) {
+			if err := fileNameError(entry); err != nil {
+				noteLost(wrapMFTError(entryNum, "read $FILE_NAME", err))
+			}
 		}
 
-		fnAttrs := entry.FindAllAttributes(AttrTypeFileName)
-		if len(fnAttrs) == 0 {
-			continue
-		}
-
-		for _, attr := range fnAttrs {
+		for _, attr := range entry.FindAllAttributes(AttrTypeFileName) {
 			if attr.Resident == nil {
 				continue
 			}
@@ -388,21 +444,40 @@ func (v *Volume) ensureMFTParentMap() {
 
 			byParentSeq[fn.ParentSeqNum] = append(byParentSeq[fn.ParentSeqNum], idxEntry)
 		}
+		return nil
+	})
+	if err != nil {
+		// Nothing is kept, so the next listing walks again.
+		return err
 	}
 
-	v.mftParentMap = parentMap
-	v.mftParentMapInit = true
+	var loss error
+	switch {
+	case bitmapErr != nil:
+		loss = fmt.Errorf("parent-link fallback cannot tell lost MFT records from free ones: %w", bitmapErr)
+	case lost > 0:
+		loss = fmt.Errorf("parent-link fallback could not read %d in-use MFT records, any of which may name this directory: %w",
+			lost, firstLost)
+	}
+
+	v.mftParentMap, v.mftParentLoss, v.mftParentMapInit = parentMap, loss, true
+	return loss
 }
 
-func (v *Volume) getMFTParentCandidates(parentEntryNum uint64, parentEntry *MFTEntry) []IndexEntry {
-	v.ensureMFTParentMap()
+// getMFTParentCandidates returns the records whose $FILE_NAMEs name the
+// directory, and why that list may be short; see ensureMFTParentMap.
+func (v *Volume) getMFTParentCandidates(parentEntryNum uint64, parentEntry *MFTEntry) ([]IndexEntry, error) {
+	loss := v.ensureMFTParentMap()
+	if errors.Is(loss, ErrVolumeClosed) {
+		return nil, loss
+	}
 
 	v.mftParentMapMu.RLock()
 	defer v.mftParentMapMu.RUnlock()
 
 	byParentSeq, ok := v.mftParentMap[parentEntryNum]
 	if !ok {
-		return nil
+		return nil, loss
 	}
 
 	seqs := mftParentLookupSequences(parentEntry)
@@ -413,10 +488,15 @@ func (v *Volume) getMFTParentCandidates(parentEntryNum uint64, parentEntry *MFTE
 		}
 	}
 
-	return out
+	return out, loss
 }
 
 // Open opens a file or directory by its MFT entry number.
+//
+// The File reads the record's unnamed $DATA stream. A record with none, and
+// nothing saying it had one, such as $UsnJrnl's, reads its first named stream
+// instead; use OpenStream to read such a file's streams by name. See
+// ErrDataStreamLost for a record that did have one.
 func (v *Volume) Open(entryNum uint64) (*File, error) {
 	if v.IsClosed() {
 		return nil, ErrVolumeClosed
@@ -456,6 +536,12 @@ func (v *Volume) Open(entryNum uint64) (*File, error) {
 	// Find primary $DATA attribute.
 	// Prefer unnamed stream so ADS ordering does not affect default reads.
 	dataAttr := entry.FindPrimaryDataAttribute()
+	content := v.resolveContent(entry)
+	if contentStreamMissing(entry, content) {
+		// The fallback to a named stream would read an alternate stream as
+		// the file, and write into it.
+		dataAttr = nil
+	}
 
 	file := &File{
 		volume:   v,
@@ -464,7 +550,7 @@ func (v *Volume) Open(entryNum uint64) (*File, error) {
 		name:     fn.Name,
 		isDir:    entry.IsDirectory(),
 		dataAttr: dataAttr,
-		wof:      wofStateForStream(v.resolveWOF(entry), dataAttr),
+		content:  contentForStream(content, dataAttr),
 	}
 
 	// Get size from $DATA attribute or $FILE_NAME
@@ -474,8 +560,8 @@ func (v *Volume) Open(entryNum uint64) (*File, error) {
 		} else if dataAttr.NonResident != nil {
 			file.size = dataAttr.NonResident.RealSize
 		}
-	} else if fn != nil {
-		file.size = fn.RealSize
+	} else {
+		file.size = fileNameSize(entry)
 	}
 
 	return file, nil
@@ -655,12 +741,15 @@ func (f *File) ReadSupport() FileReadSupport {
 	}
 
 	if f.dataAttr == nil {
+		// Nothing to read is an empty file, unless its stream was lost or its
+		// content is elsewhere.
+		applyContentSupport(&support, f.content)
 		return support
 	}
 
 	support = f.dataAttr.ReadSupport()
 	f.volume.applyCompressionSupport(&support, f.entryNum, f.dataAttr)
-	applyWOFSupport(&support, f.wof)
+	applyContentSupport(&support, f.content)
 
 	return support
 }
@@ -676,6 +765,11 @@ func (f *File) Read(p []byte) (int, error) {
 }
 
 // ReadAt reads len(p) bytes from the file starting at offset.
+//
+// It returns io.EOF only at the file's end. A stream whose runs end before the
+// size it declares cannot be read past them, and a read reaching there fails
+// with an error matching [ErrStreamUnaddressable] after the bytes before it;
+// see [Volume.ReadDataRuns] for the other ways a read can fail part way.
 func (f *File) ReadAt(p []byte, offset int64) (int, error) {
 	if f.volume.IsClosed() {
 		return 0, ErrVolumeClosed
@@ -689,21 +783,30 @@ func (f *File) ReadAt(p []byte, offset int64) (int, error) {
 		return 0, ErrInvalidOffset
 	}
 
+	// A WOF-compacted, deduplicated or placeholder file's unnamed $DATA lacks
+	// some or all of its content, and a lost one holds none, so everything
+	// below would read zeros, or nothing, and report them as content. This is
+	// checked before it all: before the end of the file, since a lost stream's
+	// size is only what a $FILE_NAME gives, often 0, and before the resident
+	// branch, since such a file can carry a resident stub.
+	if err := f.content.blockingError(); err != nil {
+		return 0, err
+	}
+
+	// Past this every size would read as negative, and every read as the end
+	// of the file.
+	if f.size > math.MaxInt64 {
+		return 0, wrapAttributeError(AttrTypeData, attributeName(f.dataAttr), "read",
+			fmt.Errorf("%w: it declares %d bytes, more than a stream can hold", ErrInvalidAttribute, f.size))
+	}
+
 	if offset >= int64(f.size) {
 		return 0, io.EOF
 	}
 
 	if f.dataAttr == nil {
-		// No data attribute means empty file
+		// Nothing says a file with no $DATA had any: it is empty.
 		return 0, io.EOF
-	}
-
-	// A WOF-compacted file's unnamed $DATA holds none of its content, so
-	// every branch below would read zeros and report them as content. This is
-	// checked before them all, and ahead of the resident branch too, since a
-	// compacted file can carry a resident stub.
-	if err := f.wof.blockingError(); err != nil {
-		return 0, err
 	}
 
 	// Handle resident data
@@ -740,17 +843,17 @@ func (f *File) ReadAt(p []byte, offset int64) (int, error) {
 			if err := f.volume.compressionUnitError(f.entryNum, f.dataAttr.NonResident); err != nil {
 				return 0, err
 			}
-			n, err := f.volume.readCompressedData(f.dataAttr.NonResident, offset, p[:bytesToRead])
-			if err != nil {
-				return n, err
-			}
-			if n < len(p) {
-				return n, io.EOF
-			}
-			return n, nil
 		}
 
-		n, err := f.volume.ReadDataRuns(f.dataAttr.NonResident.DataRuns, offset, p[:bytesToRead])
+		// Only the bytes below the valid data length were ever written; the rest
+		// read as zeros, as Windows reads them.
+		stored := int(max(0, min(int64(bytesToRead), int64(f.validDataLength())-offset)))
+		n, err := f.readStored(p[:stored], offset)
+		if err == nil && stored < bytesToRead {
+			var zeroed int
+			zeroed, err = f.readUnwritten(p[stored:bytesToRead], offset+int64(stored))
+			n += zeroed
+		}
 		if err != nil {
 			return n, err
 		}
@@ -764,10 +867,79 @@ func (f *File) ReadAt(p []byte, offset int64) (int, error) {
 	return 0, fmt.Errorf("no data in $DATA attribute")
 }
 
+// validDataLength is how many bytes of f's non-resident stream were written:
+// its InitializedSize, capped at its size.
+func (f *File) validDataLength() uint64 {
+	return min(f.dataAttr.NonResident.InitializedSize, f.size)
+}
+
+// readStored reads p from f's non-resident stream at offset, all of it below
+// the valid data length, failing where the runs end.
+func (f *File) readStored(p []byte, offset int64) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+
+	if f.dataAttr.IsCompressed() {
+		n, err := f.volume.readCompressedData(f.dataAttr.NonResident, offset, p)
+		// io.EOF from here means the runs ran out, which the stream did not.
+		if err != nil && !errors.Is(err, io.EOF) {
+			return n, err
+		}
+		if n < len(p) {
+			return n, f.runsEndError(offset + int64(n))
+		}
+		return n, nil
+	}
+
+	n, err := f.volume.ReadDataRuns(f.dataAttr.NonResident.DataRuns, offset, p)
+	if err != nil {
+		return n, err
+	}
+	if n < len(p) {
+		return n, f.runsEndError(offset + int64(n))
+	}
+	return n, nil
+}
+
+// readUnwritten fills p, which starts at offset at past f's valid data length,
+// with the zeros NTFS reads there. The disk is not read: those clusters were
+// allocated but never written, so they hold whatever was there before,
+// possibly another file's data. The runs must still reach the bytes, as they
+// must for every byte of a stream, so damage past the valid data length is
+// reported as it is before it.
+func (f *File) readUnwritten(p []byte, at int64) (int, error) {
+	end := uint64(at) + uint64(len(p))
+	reach, err := runsReach(f.dataAttr.NonResident.DataRuns, f.volume.bytesPerCluster, end)
+	n := int(max(reach, uint64(at)) - uint64(at))
+	clear(p[:n])
+	if err != nil {
+		return n, wrapAttributeError(AttrTypeData, attributeName(f.dataAttr), "read", err)
+	}
+	if n < len(p) {
+		return n, f.runsEndError(at + int64(n))
+	}
+	return n, nil
+}
+
+// runsEndError is why a read of f stopped at offset at, short of the size it
+// declares: its runs end there. Returning io.EOF instead would end the file
+// early in every caller's eyes, ReadAll's included.
+func (f *File) runsEndError(at int64) error {
+	return wrapAttributeError(AttrTypeData, attributeName(f.dataAttr), "read",
+		fmt.Errorf("%w: it declares %d bytes and its runs end at %d", ErrStreamUnaddressable, f.size, at))
+}
+
 // ReadAll reads the entire file contents.
 func (f *File) ReadAll() ([]byte, error) {
 	if f.isDir {
 		return nil, ErrNotFile
+	}
+
+	// Refused here as ReadAt refuses it, since the shortcut below never reads:
+	// a lost stream's size is only what its $FILE_NAME gives, often 0.
+	if err := f.content.blockingError(); err != nil {
+		return nil, err
 	}
 
 	if f.size == 0 {
@@ -856,33 +1028,39 @@ func (f *File) ReadDir() ([]DirEntry, error) {
 
 	// Check if there's an $INDEX_ALLOCATION attribute (for large directories)
 	var skipped int
-	var indexErr error
+	var indexErr, sizeErr error
 	indexAllocAttr := f.entry.FindAttribute(AttrTypeIndexAllocation, "$I30")
 	if indexAllocAttr != nil && indexAllocAttr.NonResident != nil {
 		// A damaged $INDEX_ALLOCATION must not cost the caller the entries
 		// $INDEX_ROOT already yielded, so the records that fail are counted
 		// and reported rather than aborting the listing.
 		skipped, indexErr = f.readIndexAllocation(indexAllocAttr.NonResident, f.volume.indexBlockSize(indexRoot), acc)
-		f.resolveZeroSizedEntries(acc.entries)
+		sizeErr = f.resolveZeroSizedEntries(acc.entries)
 	}
 
 	// Optional TSK-style fallback: include children inferred from MFT
 	// $FILE_NAME parent links. This can be expensive on large volumes.
+	var fallbackErr error
 	if f.volume.mftParentFallbackEnabled() {
-		for _, candidate := range f.volume.getMFTParentCandidates(f.entryNum, f.entry) {
+		var candidates []IndexEntry
+		candidates, fallbackErr = f.volume.getMFTParentCandidates(f.entryNum, f.entry)
+		for _, candidate := range candidates {
 			acc.add(candidate)
 		}
 	}
+	if errors.Is(sizeErr, ErrVolumeClosed) || errors.Is(fallbackErr, ErrVolumeClosed) {
+		return nil, ErrVolumeClosed
+	}
 
-	if indexErr != nil || skipped > 0 {
-		if indexErr == nil {
-			indexErr = ErrCorruptIndex
-		}
+	if skipped > 0 && indexErr == nil {
+		indexErr = ErrCorruptIndex
+	}
+	if listingErr := joinErrors(indexErr, sizeErr, fallbackErr); listingErr != nil {
 		partial := &PartialDirError{
 			EntryNum:  f.entryNum,
 			Recovered: len(acc.entries),
 			Skipped:   skipped,
-			Err:       indexErr,
+			Err:       listingErr,
 		}
 		if f.volume.strict {
 			return nil, &StrictError{Record: f.entryNum, Index: "$I30", VCN: -1, Check: "partial-listing", Err: partial}
@@ -1050,13 +1228,38 @@ func parseIndexRecord(record []byte) ([]IndexEntry, error) {
 // files ($LogFile, $AttrDef, $Boot, $UpCase, etc.). Resolve the actual DATA
 // attribute size for any non-directory entry that reports 0 bytes so callers
 // see the real on-disk size.
-func (f *File) resolveZeroSizedEntries(entries []DirEntry) {
+//
+// A live entry whose own record was lost keeps the 0 the index gave, which may
+// be wrong, so the returned error counts those entries and names the first
+// failure; recordLost says which failures are losses rather than free records.
+// An entry recovered as deleted may name a record since freed or reused, which
+// says nothing about this listing, so its failure is not counted.
+func (f *File) resolveZeroSizedEntries(entries []DirEntry) error {
+	var unresolved int
+	var first error
+
 	for i := range entries {
 		if entries[i].IsDirectory || entries[i].Size != 0 {
 			continue
 		}
 		mftEntry, err := f.volume.GetMFTEntry(entries[i].EntryNum)
+		if err == nil {
+			// The size is the unnamed $DATA's, and a record that lost it has
+			// none to give.
+			if lost := dataStreamLost(mftEntry); lost != nil {
+				err = wrapMFTError(entries[i].EntryNum, "find $DATA", lost)
+			}
+		}
 		if err != nil {
+			if errors.Is(err, ErrVolumeClosed) {
+				return err
+			}
+			if !entries[i].Deleted && f.volume.recordLost(entries[i].EntryNum, err) {
+				unresolved++
+				if first == nil {
+					first = err
+				}
+			}
 			continue
 		}
 		if dataAttr := mftEntry.FindPrimaryDataAttribute(); dataAttr != nil {
@@ -1067,6 +1270,30 @@ func (f *File) resolveZeroSizedEntries(entries []DirEntry) {
 			}
 		}
 	}
+
+	if unresolved == 0 {
+		return nil
+	}
+	return fmt.Errorf("%d entries listed with size 0 have a record that could not be read for the real size: %w",
+		unresolved, first)
+}
+
+// joinErrors joins the errors that are not nil: nil when none is, and the error
+// itself when only one is, so a lone cause keeps its own identity.
+func joinErrors(errs ...error) error {
+	var kept []error
+	for _, err := range errs {
+		if err != nil {
+			kept = append(kept, err)
+		}
+	}
+	switch len(kept) {
+	case 0:
+		return nil
+	case 1:
+		return kept[0]
+	}
+	return errors.Join(kept...)
 }
 
 // GetMetadata returns the standard information for this file.

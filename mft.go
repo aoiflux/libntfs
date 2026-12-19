@@ -298,10 +298,11 @@ const maxAttributeListSize = 64 << 20
 // VCN order so callers see a single, contiguous run-list.
 //
 // The merge goes as far as the volume allows: a part that cannot be read or
-// found is left out, and the rest is still merged, because a damaged file's
-// other attributes are still worth reading. Every part left out is reported in
-// the returned error, which [MFTEntry.AttributeListError] hands to callers;
-// nil means the list was merged whole.
+// found, or that sits in an extension record now another file's, is left out,
+// and the rest is still merged, because a damaged file's other attributes are
+// still worth reading. Every part left out is reported in the returned error,
+// which [MFTEntry.AttributeListError] hands to callers; nil means the list was
+// merged whole.
 func (v *Volume) resolveAttributeList(entry *MFTEntry, entryNum uint64) error {
 	listData, err := v.readAttributeList(entry)
 	if err != nil {
@@ -328,7 +329,7 @@ func (v *Volume) resolveAttributeList(entry *MFTEntry, entryNum uint64) error {
 	// Cache loaded extension entries so each record is read at most once, and
 	// remember which of their attributes a list entry has already claimed.
 	extCache := make(map[uint64]*MFTEntry)
-	unreadable := make(map[uint64]bool) // reported once, however many entries name it
+	unusable := make(map[uint64]bool) // reported once, however many entries name it
 	claimed := make(map[*Attribute]bool)
 
 	for _, listEntry := range listEntries {
@@ -344,7 +345,7 @@ func (v *Volume) resolveAttributeList(entry *MFTEntry, entryNum uint64) error {
 				listEntry.AttributeType, listEntry.Name, listEntry.AttributeID))
 			continue
 		}
-		if unreadable[extNum] {
+		if unusable[extNum] {
 			continue
 		}
 
@@ -352,8 +353,11 @@ func (v *Volume) resolveAttributeList(entry *MFTEntry, entryNum uint64) error {
 		if !ok {
 			var fetchErr error
 			extEntry, fetchErr = v.readMFTEntry(extNum) // avoid recursive resolveAttributeList
+			if fetchErr == nil {
+				fetchErr = extensionOwnerError(extEntry, extNum, entry, entryNum)
+			}
 			if fetchErr != nil {
-				unreadable[extNum] = true
+				unusable[extNum] = true
 				failures = append(failures, fetchErr)
 				continue
 			}
@@ -524,6 +528,29 @@ func (v *Volume) readAttributeList(entry *MFTEntry) ([]byte, error) {
 	return buf, nil
 }
 
+// extensionOwnerError is why record extNum, which the $ATTRIBUTE_LIST of record
+// baseNum names, cannot be merged into base, or nil when it can.
+//
+// An extension record names its base record in its header. One that names
+// another record, or none, has been taken over since the list was written, as
+// a deleted file's extension records often are, and holds another file's
+// attributes. While the base is in use the sequence number must match too,
+// since a record written for an earlier file at the same number carries that
+// file's. Once the base is deleted its own sequence number may have moved on,
+// so only the record number is compared.
+func extensionOwnerError(ext *MFTEntry, extNum uint64, base *MFTEntry, baseNum uint64) error {
+	owner := ext.BaseRecordRef
+	if FileReferenceEntry(owner) == baseNum && (!base.IsInUse() || FileReferenceSequence(owner) == base.SequenceNum) {
+		return nil
+	}
+	names := "no base record"
+	if owner != 0 {
+		names = fmt.Sprintf("record %d sequence %d", FileReferenceEntry(owner), FileReferenceSequence(owner))
+	}
+	return wrapMFTError(extNum, "check base record", fmt.Errorf("%w: it names %s, not record %d sequence %d",
+		ErrForeignExtensionRecord, names, baseNum, base.SequenceNum))
+}
+
 // incompleteAttributeList reports the parts of record entryNum's
 // $ATTRIBUTE_LIST that could not be merged, or nil when there are none.
 func incompleteAttributeList(entryNum uint64, failures ...error) error {
@@ -536,7 +563,8 @@ func incompleteAttributeList(entryNum uint64, failures ...error) error {
 
 // AttributeListError reports that the entry's $ATTRIBUTE_LIST could not be
 // resolved in full: the list itself, or an extension record it names, could not
-// be read, or an attribute it names was not found there.
+// be read, an extension record it names belongs to another file
+// ([ErrForeignExtensionRecord]), or an attribute it names was not found there.
 //
 // The entry then holds only what could be read: names, streams or run-list
 // extents held in the missing records are absent, and a run list built from it
@@ -637,9 +665,15 @@ func (v *Volume) mftEntryVolumeOffset(entryNum uint64) (int64, error) {
 		return 0, fmt.Errorf("%w: MFT entry %d is in a sparse run", ErrMFTEntryUnaddressable, entryNum)
 	}
 
-	cluster := uint64(run.StartCluster)
-	clusterOffset := cluster * uint64(v.bytesPerCluster)
-	return int64(clusterOffset + offsetInRun), nil
+	// A run reaching past the volume is reported by MFTDataRunsError, but a
+	// record there is no more this volume's than one past the runs: its bytes
+	// are whatever follows the volume in the image.
+	recordSize := uint64(v.mftRecordSize)
+	start, inside := v.bytesInVolume(run.StartCluster, offsetInRun, recordSize)
+	if inside < recordSize {
+		return 0, fmt.Errorf("%w: MFT entry %d lies outside the volume", ErrMFTEntryUnaddressable, entryNum)
+	}
+	return int64(start), nil
 }
 
 // errMFTEntryBeyondRuns is why record entryNum cannot be located: it lies past
@@ -1054,16 +1088,36 @@ func (e *MFTEntry) GetFileName() (*FileName, error) {
 }
 
 // GetStandardInformation returns the standard information for this entry.
+//
+// It returns ErrAttributeNotFound only when the entry has no
+// $STANDARD_INFORMATION, as an extension record has none. One that is there but
+// non-resident, which NTFS never writes, or too short to parse is damage, and
+// the error matches [ErrInvalidStandardInformation].
 func (e *MFTEntry) GetStandardInformation() (*StandardInformation, error) {
 	attr := e.FindAttribute(AttrTypeStandardInfo, "")
-	if attr == nil || attr.Resident == nil {
+	if attr == nil {
 		return nil, ErrAttributeNotFound
+	}
+	if attr.Resident == nil {
+		return nil, fmt.Errorf("%w: it is non-resident", ErrInvalidStandardInformation)
 	}
 
 	return parseStandardInformationAttribute(attr.Resident.Value)
 }
 
 // ReadDataRuns reads data from non-resident data runs.
+//
+// A read the runs end before filling comes back short. A read the volume
+// underneath cannot satisfy comes back as an *IOError, and never as io.EOF,
+// even when the cause is a run naming clusters past the end of the image: to a
+// caller, io.EOF means the stream ended, and that one did not.
+//
+// Nothing outside the volume is read. A run naming clusters before its first
+// or past its last fails the read where it leaves the volume, after the bytes
+// inside it, with an error matching [ErrInvalidCluster]: on a partitioned disk
+// those clusters are the next partition's. A run so long its byte length
+// overflows fails with [ErrInvalidDataRun], since every run after it would be
+// read at the wrong offset.
 func (v *Volume) ReadDataRuns(runs []DataRun, offset int64, buf []byte) (int, error) {
 	if len(buf) == 0 {
 		return 0, nil
@@ -1074,6 +1128,7 @@ func (v *Volume) ReadDataRuns(runs []DataRun, offset int64, buf []byte) (int, er
 
 	bytesRead := 0
 	offsetU := uint64(offset)
+	bytesPerCluster := uint64(v.bytesPerCluster)
 
 	startRun := 0
 	currentOffset := uint64(0)
@@ -1085,7 +1140,8 @@ func (v *Volume) ReadDataRuns(runs []DataRun, offset int64, buf []byte) (int, er
 				return v.mftDataRunEnds[i] > offsetU
 			})
 			if startRun >= len(runs) {
-				return 0, io.EOF
+				// Past every run: short, as any read the runs end before is.
+				return 0, nil
 			}
 			if startRun > 0 {
 				currentOffset = v.mftDataRunEnds[startRun-1]
@@ -1095,11 +1151,16 @@ func (v *Volume) ReadDataRuns(runs []DataRun, offset int64, buf []byte) (int, er
 
 	for runIdx := startRun; runIdx < len(runs); runIdx++ {
 		run := runs[runIdx]
-		runBytes := run.LengthClusters * uint64(v.bytesPerCluster)
+		hi, runBytes := bits.Mul64(run.LengthClusters, bytesPerCluster)
+		runEnd, carry := bits.Add64(currentOffset, runBytes, 0)
+		if hi != 0 || carry != 0 {
+			return bytesRead, fmt.Errorf("%w: run %d, %d clusters long, overflows the stream's byte offsets",
+				ErrInvalidDataRun, runIdx, run.LengthClusters)
+		}
 
 		// Skip runs before our offset
-		if currentOffset+runBytes <= offsetU {
-			currentOffset += runBytes
+		if runEnd <= offsetU {
+			currentOffset = runEnd
 			continue
 		}
 
@@ -1109,34 +1170,21 @@ func (v *Volume) ReadDataRuns(runs []DataRun, offset int64, buf []byte) (int, er
 			offsetInRun = offsetU - currentOffset
 		}
 
-		bytesToRead := uint64(len(buf) - bytesRead)
-		bytesAvailable := runBytes - offsetInRun
-		if bytesToRead > bytesAvailable {
-			bytesToRead = bytesAvailable
-		}
-
-		readLen := int(bytesToRead)
+		readLen := int(min(uint64(len(buf)-bytesRead), runBytes-offsetInRun))
 
 		if run.IsSparse {
 			// Sparse run - fill with zeros
 			clear(buf[bytesRead : bytesRead+readLen])
 			bytesRead += readLen
 		} else {
-			// Read from disk
-			cluster := uint64(run.StartCluster)
-			clusterOffset := cluster * uint64(v.bytesPerCluster)
-			readOffset := int64(clusterOffset + offsetInRun)
-
-			// readOffset came from raw cluster arithmetic, so it is
-			// volume-relative.
-			n, err := v.readAtVolume(buf[bytesRead:bytesRead+readLen], readOffset)
+			n, err := v.readRun(run, offsetInRun, buf[bytesRead:bytesRead+readLen])
 			bytesRead += n
 			if err != nil {
 				return bytesRead, err
 			}
 		}
 
-		currentOffset += runBytes
+		currentOffset = runEnd
 
 		if bytesRead >= len(buf) {
 			break
@@ -1144,4 +1192,43 @@ func (v *Volume) ReadDataRuns(runs []DataRun, offset int64, buf []byte) (int, er
 	}
 
 	return bytesRead, nil
+}
+
+// readRun fills dst from offsetInRun bytes into the allocated run. It reads
+// what lies inside the volume, then fails where the run leaves it.
+func (v *Volume) readRun(run DataRun, offsetInRun uint64, dst []byte) (int, error) {
+	start, inside := v.bytesInVolume(run.StartCluster, offsetInRun, uint64(len(dst)))
+
+	n := 0
+	if inside > 0 {
+		var err error
+		// start came from cluster arithmetic, so it is volume-relative.
+		n, err = v.readAtVolume(dst[:inside], int64(start))
+		// An io.ReaderAt may report io.EOF alongside a read it filled.
+		if err != nil && (n < int(inside) || !errors.Is(err, io.EOF)) {
+			return n, v.runReadError(int64(start), n, int(inside), err)
+		}
+	}
+
+	if int(inside) < len(dst) {
+		return n, v.runOutsideVolumeError(run)
+	}
+	return n, nil
+}
+
+// runReadError is why a read of readLen bytes at readOffset, inside a run,
+// stopped after n. io.EOF there means the run names clusters the image does not
+// hold, so it is reported as io.ErrUnexpectedEOF from where the image ran out.
+func (v *Volume) runReadError(readOffset int64, n, readLen int, err error) error {
+	var ioErr *IOError
+	switch {
+	case errors.Is(err, ErrVolumeClosed):
+		return err
+	case errors.Is(err, io.EOF):
+		return v.ioErrorAt("read", readOffset+int64(n), readLen-n, io.ErrUnexpectedEOF)
+	case errors.As(err, &ioErr):
+		return err
+	default:
+		return v.ioErrorAt("read", readOffset, readLen, err)
+	}
 }

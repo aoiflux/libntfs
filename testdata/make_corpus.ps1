@@ -110,6 +110,19 @@ try {
     & cmd.exe /c mklink "$drive\link.txt" "$drive\host.txt" | Out-Null
     & cmd.exe /c mklink /J "$drive\junction" "$drive\docs" | Out-Null
 
+    # A file whose names outgrow its MFT record: each hard link adds a
+    # $FILE_NAME, and long ones fill a 1 KiB record within a few links, so
+    # Windows moves them into extension records and writes an $ATTRIBUTE_LIST.
+    # It is how the corpus checks that every extension record names its file
+    # back, as TestCorpusAttributeListResolves expects (corpusHardLinks links).
+    New-Item -ItemType Directory -Path "$drive\hardlinks" | Out-Null
+    Set-Content -Path "$drive\hardlinks\original.txt" -Value 'one file, many names' -NoNewline
+    $longName = 'n' * 100
+    1..24 | ForEach-Object {
+        & fsutil.exe hardlink create ("$drive\hardlinks\link{0:D2}-$longName.txt" -f $_) "$drive\hardlinks\original.txt" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "fsutil hardlink create failed for link $_" }
+    }
+
     # A deleted file, recoverable from index slack.
     Set-Content -Path "$drive\deleted.txt" -Value 'this file is removed' -NoNewline
     Remove-Item "$drive\deleted.txt" -Force

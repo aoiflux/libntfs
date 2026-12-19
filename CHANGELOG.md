@@ -5,7 +5,21 @@ All notable changes to libntfs are recorded here. Versions follow the git tags.
 ## v0.4.0
 
 MFT walks can now promise not to lose part of a volume without saying so, and a
-`$MFT` that continues in extension records is read whole.
+`$MFT` that continues in extension records is read whole. The change journal
+and `$Secure` walks make the same promise, and no walk, listing, read or lookup
+now returns nil, a short value or "not found" after losing part of what it
+read. A file no longer takes on attributes from an extension record another
+file now owns, and a live file whose `$STANDARD_INFORMATION` is lost is
+reported rather than delivered as if it had no timestamps. Nothing is read from
+outside the volume any more, a file whose runs end early no longer reads as a
+shorter file, and a fragment map that does not place the whole stream says so.
+Nothing is written outside the volume either, and a refused in-place write
+writes nothing. Bytes past a stream's valid data length read as zeros, as
+Windows reads them, and a deduplicated, HSM or placeholder file whose content is
+not all in its stream is refused, as a WOF-compacted file already was. A file
+whose record has lost its unnamed `$DATA` no longer reads as empty, or as one of
+its alternate streams. A name in the `$LogFile`'s open attribute table no
+longer passes from an older checkpoint to the attribute that reused its slot.
 
 A walk given `WalkConfig.StopOnReadError` either delivers every live MFT record
 whole, live meaning the `$MFT`'s own `$BITMAP` marks it in use, or returns an
@@ -15,9 +29,27 @@ Without it, `WalkConfig.OnSkip` is called once for each live record not
 delivered whole, in entry order. It receives the path when the walk knows one,
 the record number, a `SkipReason` (`read-error`, `unaddressable`,
 `corrupt-record`, `torn-record` or `partial-record`) and the error. Only
-`partial-record` delivers the record afterwards, holding what could be read.
-Free records are not skips. With neither option set, walks behave exactly as in
+`partial-record`, a record that parsed with part of it lost (an
+`$ATTRIBUTE_LIST` not resolved in full, a file without a usable
+`$STANDARD_INFORMATION` or without its unnamed `$DATA`, or in a report a file
+whose `$DATA` fragment map is incomplete), delivers the record afterwards,
+holding what could be read. Free
+records are not skips. With neither option set, walks behave exactly as in
 v0.3.6.
+
+`USNWalkConfig` and `SecurityWalkConfig` give the same two options to the change
+journal and `$Secure`. A USN walk given `StopOnReadError` either accounts for
+every byte of `$J` as a delivered record or zero padding, or returns a
+`*StreamError` naming the first stretch that is neither. `OnSkip` receives each
+such stretch's offset, length, reason and error. A `$Secure` walk judges `$SDS`
+against `$SII`, the index of every security ID in use. With `StopOnReadError` it
+delivers every ID `$SII` lists or returns the `*SecurityDescriptorError` of the
+first it cannot, and `OnSkip` receives each such ID. Without a usable `$SII`,
+either option fails the walk with `ErrInvalidSecurityIndex` before anything is
+delivered. The `$LogFile` walk stays best effort, with no such options, until a
+log Windows wrote can prove which fragments a healthy log holds. Every walk,
+with or without options, now fails rather than returning nil when a read fails
+or a run list ends before its stream does.
 
 ### Fixed
 
@@ -57,6 +89,177 @@ v0.3.6.
   could not read. A live record carrying a reparse point that `$R` did not list
   was never seen, and the index was called exact. Such a record now fails the
   check with a `*StrictError` (check `mft-walk`).
+- **NTFS-W7.** `(*Volume).EachUSNRecord` stopped at the first chunk of `$J`
+  that would not read, or where a run list shorter than the journal ended, and
+  returned nil, so the journal seemed simply to end there. It now returns a
+  `*StreamError` naming the stretch, after delivering every record before it.
+  A chunk that fails is read again a cluster at a time, so the records in the
+  clusters that do read are delivered first.
+- **NTFS-W8.** `(*Volume).EachLogRecord` did the same with `$LogFile`, and now
+  returns a `*StreamError` naming the page where the log stopped.
+- **NTFS-W9.** `EachSecurityDescriptor` read `$SDS` in one piece. One cluster
+  that would not read failed the whole walk before anything was delivered, even
+  though every `$SDS` entry has a mirror copy. A run list shorter than `$SDS`, or
+  an unreadable mirror half, passed with nil, and a descriptor the scan of
+  `$SDS` stepped over was missed. `$SDS` is now read in chunks. A descriptor
+  whose first copy is lost is taken from its mirror, and every ID `$SII` lists
+  is read from where `$SII` places it. Once every descriptor it could read has
+  been delivered, the walk returns a `*StreamError` for each stretch of `$SDS`
+  it could not read.
+- **NTFS-W10.** `SecurityDescriptorByID`, and so `File.SecurityDescriptor`,
+  returned `ErrSecurityDescriptorNotFound` for an ID whose descriptor was
+  damaged, so damage read as absence. An ID `$SII` lists whose descriptor
+  neither copy yields now returns a `*SecurityDescriptorError` naming the ID,
+  the reason and the `$SDS` offset. When `$SII` itself is unusable, "not found"
+  is given only if all of `$SDS` could be read.
+- **NTFS-W11.** The opt-in `SetMFTParentFallback` scan passed over MFT records
+  it could not read, so `ReadDir` could miss a child that only such a record
+  named, and still return nil. A lost in-use record, judged by the `$MFT`
+  `$BITMAP`, now makes every listing that uses the fallback return a
+  `*PartialDirError`. So does an unusable bitmap, since the scan then cannot
+  tell lost records from free ones.
+- **NTFS-W12.** `ReadDir` fills in the size of an entry the index lists as 0
+  from the file's own record. When that record could not be read, the 0 was
+  returned as the size, with no error. The entry is still listed at 0, but
+  `ReadDir` now returns a `*PartialDirError` saying so, unless the record is
+  free, judged as for W11.
+- **NTFS-W13.** A data run pointing past the end of the image read as the end
+  of the file: `ReadAll` returned the bytes before it and nil, and `ReadAt`
+  returned `io.EOF`. Both now return an `*IOError` matching
+  `io.ErrUnexpectedEOF`, from where the image ran out.
+- **NTFS-W14.** An attribute value read through its runs came back short, with
+  no error, when a later run would not read or the runs ended before the size
+  the attribute declares. `IndexBitmap` returned 4096 bytes of the 8192 it
+  declares, so every index block past the cut read as free. The value is now
+  read whole or not at all. That covers `IndexBitmap`, `ExtendedAttributes`,
+  `EAInformation`, `ReparsePoint`, the `$UpCase` table and the `$MFT`
+  `$BITMAP`. A short run list returns an error matching
+  `ErrStreamUnaddressable`, and a failed read returns its `*IOError`.
+- **NTFS-W15.** An `$ATTRIBUTE_LIST` was merged with whatever the extension
+  records it names held, and nothing checked that each record names the file
+  back. Once another file took over a deleted file's extension record, the
+  deleted file was listed with the newcomer's names, streams and extents. A
+  damaged list could do the same to a live file, or to the `$MFT`'s own runs.
+  An extension record is now merged only when its header names the file, and,
+  while the file is in use, carries its sequence number. Any other is left out
+  and reported in `AttributeListError`, matching the new
+  `ErrForeignExtensionRecord`; for the `$MFT`, in `MFTDataRunsError`. **On a
+  healthy volume, a deleted file whose extension records were reused now shows
+  fewer names, streams or extents than in v0.3.6, and a non-nil
+  `AttributeListError`.** What it showed before belonged to another file.
+- **NTFS-W16.** A live file whose `$STANDARD_INFORMATION` was missing,
+  non-resident or too short to parse was delivered by every walk as whole, and
+  read as a file with no timestamps or file attributes, so a comparison saw its
+  times change to zero. Given `StopOnReadError` or `OnSkip`, `WalkMFT`,
+  `WalkFiles` and `ReportWithConfig` now refuse it, or report it as
+  `partial-record` with an error matching the new
+  `ErrInvalidStandardInformation` and then deliver it. A file here is a record
+  its own header marks in use that is not an extension record. Separately,
+  `GetStandardInformation` returned `ErrAttributeNotFound` for a non-resident
+  `$STANDARD_INFORMATION`, and `File.SecurityDescriptor` returned
+  `ErrSecurityDescriptorNotFound` for any damaged one. Both now return an error
+  matching `ErrInvalidStandardInformation`.
+- **NTFS-W17.** `File.Fragments` and `AttributeFragments` returned nil for a
+  map that did not place the whole stream: runs that end before the declared
+  size, a run past the volume's last cluster (even one before cluster 0, mapped
+  to a negative image offset), a run whose length overflows the stream's
+  offsets (mapped to wrapped offsets), and a declared size past what a stream
+  can hold (an empty map). They now return the fragments the run list gives
+  together with an error matching the new `ErrIncompleteFragments`, which also
+  names the cause, and the overflowing run ends the map. A report given
+  `StopOnReadError` or `OnSkip` refuses such a file, or reports it as
+  `partial-record` and delivers it; a default report lists the same fragments
+  as before, apart from the overflow case.
+- **NTFS-W18.** A read of a file whose runs end before its declared size read
+  as the end of the file, so `ReadAll` returned a shorter file and nil.
+  Compressed files did the same. `File.ReadAt` now fails there with an error
+  matching `ErrStreamUnaddressable`, after the bytes the runs do hold. A
+  non-resident `$SECURITY_DESCRIPTOR` cut short the same way was parsed with a
+  zeroed tail; it is now read whole or not at all. A file declaring more bytes
+  than a stream can hold read as empty; it now fails with `ErrInvalidAttribute`.
+- **NTFS-W19.** Reads went past the volume's last cluster into whatever follows
+  it on the disk, the next partition on a partitioned one, and returned those
+  bytes as the file's. `ReadDataRuns` now reads the part of a run inside the
+  volume and then fails with an error matching `ErrInvalidCluster`; a run
+  starting before cluster 0 fails the same way, and one whose length overflows
+  fails with `ErrInvalidDataRun`. `ReadClusters` checked only the first
+  cluster, and a count large enough overflowed its buffer size; it now refuses
+  any range not wholly inside the volume. An MFT record a `$MFT` run places
+  past the volume is now unaddressable (`ErrMFTEntryUnaddressable`), so a
+  guaranteed walk reports it as `unaddressable` rather than parsing foreign
+  bytes. The change journal and `$Secure` walks report a stretch on such a run
+  as `unaddressable`, matching `ErrInvalidCluster`, and carry on past it.
+- **NTFS-W20.** In-place writes followed a run list with nothing to bound them:
+  `WriteDataRuns`, which `File.WriteAt` uses, wrote a run past the volume's
+  last cluster into whatever follows it on the disk, and a run length that
+  overflowed wrapped the offsets. A write refused part way, by a sparse run, a
+  negative cluster or runs that end early, had already written its first runs,
+  and runs that end early returned `io.EOF`. `WriteDataRuns` now checks every
+  run the write covers before it writes anything. It refuses a run that leaves
+  the volume with `ErrInvalidCluster`, an overflow or a negative cluster with
+  `ErrInvalidDataRun`, runs that end early with `ErrStreamUnaddressable`, and a
+  sparse run with `ErrWriteUnsupported`, which now also matches
+  `ErrSparseData`.
+- **NTFS-W21.** Bytes past a non-resident stream's valid data length
+  (`InitializedSize`) were read from the disk. Those clusters were allocated
+  but never written, so they hold whatever was there before, possibly another
+  file's data; Windows reads them as zeros. `File.ReadAt`, compressed or not,
+  and the reader behind every non-resident attribute value now return zeros
+  there without reading the disk, though the runs must still reach those bytes.
+  `File.WriteAt` refuses a write that ends past the valid data length with
+  `ErrWriteUnsupported`: its bytes would never read back, and raising the
+  length is a metadata update it does not make. **This changes what a healthy
+  volume returns** for a file whose valid data length is below its size, as a
+  preallocated file's (a virtual disk, a database, a download in progress)
+  often is: such a file now reads as Windows reads it.
+- **NTFS-W22.** Only a WOF-compacted file was refused. Every other file whose
+  unnamed `$DATA` does not hold its content read that stream as the content,
+  all zeros or part zeros, with no error. Its unnamed stream is now refused for
+  a deduplicated, HSM, HSM2 or Single Instance Storage file and a container
+  layer's (WCI) placeholder, all of which keep the content in another store or
+  layer. It is also refused for a cloud files placeholder, under any provider's
+  tag, and a ProjFS, Azure File Sync or Windows 8.1 OneDrive placeholder, when
+  its stream has a hole where content not yet fetched belongs. Finally it is
+  refused for any file with a reparse point that Windows marks offline or recall
+  on data access, and any file marked recall on data access. A read then fails
+  with the new `ErrContentElsewhere`; `ReadSupport`, `Streams` and reports give
+  `Readable` false and `ContentElsewhere` true; and `File.WriteAt` refuses it
+  with `ErrWriteUnsupported`. A placeholder whose content is all present still
+  reads, and named streams are untouched.
+- **NTFS-W23.** A file whose `$REPARSE_POINT` could not be read was taken for an
+  ordinary file, though the reparse point it lost might have been WOF, dedup or
+  a placeholder. Its unnamed stream is now refused with the read's error, as is
+  one whose reparse point is too short to parse (`ErrInvalidReparsePoint`).
+- **NTFS-W24.** A file whose record holds no unnamed `$DATA` read as an empty
+  file even when its `$FILE_NAME` gave it a size: `ReadAll` returned nothing
+  and nil, `Fragments` no fragments and `Streams` no unnamed stream. A file
+  that kept an alternate stream, such as the `Zone.Identifier` a download
+  carries, read that stream as its content, and `WriteAt` wrote into it. A file
+  whose unnamed `$DATA` sat in an extension record that could not be read did
+  the same. Windows gives every file an unnamed stream, so when a `$FILE_NAME`
+  gives it a size, or the `$ATTRIBUTE_LIST` was not resolved in full, the
+  stream is now taken as lost. Reads and writes fail with the new
+  `ErrDataStreamLost`, `ReadSupport` says the file is unreadable, `Fragments`
+  returns the error with `ErrIncompleteFragments`, and `Streams` and reports
+  list the unnamed stream as unreadable, at the size the `$FILE_NAME` gives.
+  `ReadDir` reports the entry's size as unresolved with a `*PartialDirError`,
+  and `WalkMFT`, `WalkFiles` and `ReportWithConfig` given `StopOnReadError` or
+  `OnSkip` refuse such a live file or report it as `partial-record`. A file
+  refused under W22 or W23 whose record has no unnamed stream, such as a
+  placeholder with none, is treated the same way: it no longer reads as empty
+  or as an alternate stream. A placeholder is also now judged by its unnamed
+  stream, not by the first `$DATA` its record holds. A record with no unnamed
+  stream and nothing saying it had one, such as `$Secure`'s, reads as before.
+- **NTFS-W25.** `LogAttributeTable` gathered the names from every checkpoint in
+  the log into one map keyed by table slot. An attribute that reused a slot in
+  a later checkpoint therefore took the name an earlier one had there: on a
+  Windows 10 volume, `$MFT`'s unnamed `$BITMAP` resolved as `$BITMAP:$SII`. A
+  checkpoint dumps the open attribute table and then the names of its
+  attributes, so each names dump now names only the table dump before it, and a
+  name stays with the attribute it was dumped for. An attribute still open in a
+  checkpoint whose names dump the log does not hold keeps its earlier name; any
+  other entry from that checkpoint has none. The fault predates v0.4.0; only a
+  log Windows wrote showed it.
 
 ### Changed
 
@@ -79,6 +282,67 @@ v0.3.6.
   compared with `==`.
 - `EachMFTEntry` and `ReportContext` now run as `WalkMFT` and
   `ReportWithConfig` with a zero `WalkConfig`. Their results are unchanged.
+- **Calls that returned nil, a short value or "not found" on a damaged volume
+  now return an error (W7 to W14, W16 to W19, W24).** On a healthy volume
+  nothing changes. A caller that treated those results as complete will now
+  see:
+  - an error from `(*Volume).EachUSNRecord`, `EachLogRecord` and
+    `EachSecurityDescriptor` once their records have been delivered;
+  - a `*SecurityDescriptorError` that does not match
+    `ErrSecurityDescriptorNotFound`, from `SecurityDescriptorByID` and
+    `File.SecurityDescriptor`;
+  - an error matching `ErrInvalidStandardInformation`, not
+    `ErrAttributeNotFound` or `ErrSecurityDescriptorNotFound`, from
+    `GetStandardInformation` and `File.SecurityDescriptor` for a damaged
+    `$STANDARD_INFORMATION`;
+  - a `*PartialDirError` whose `Skipped` is 0 from `ReadDir`;
+  - an `*IOError` matching `io.ErrUnexpectedEOF`, not `io.EOF`, from
+    `ReadAt` and `ReadAll`;
+  - an error, not a short value, from the attribute reads listed under W14;
+  - an error matching `ErrStreamUnaddressable`, not `io.EOF`, from `ReadAt`
+    and `ReadAll` on a file whose runs end before its size, compressed or not;
+  - an error matching `ErrInvalidCluster` from `ReadAt`, `ReadAll`,
+    `ReadDataRuns` and `ReadClusters` where a run or range leaves the volume,
+    and `ErrMFTEntryUnaddressable` from `GetMFTEntry` for a record placed
+    there;
+  - an error matching `ErrIncompleteFragments`, alongside the fragments, from
+    `Fragments` and `AttributeFragments`;
+  - an error matching `ErrDataStreamLost` from `ReadAt`, `ReadAll`, `WriteAt`
+    and `Fragments` on a file whose record has lost its unnamed `$DATA`, which
+    `HasData` now reports false even when the file keeps an alternate stream.
+- `Volume.ReadAt` and `Volume.WriteAt` still read and write the raw volume at
+  any offset; they are the only calls not bounded by the volume's cluster
+  count.
+- **Two more changes reach healthy volumes, besides W1.** A file whose valid
+  data length is below its size now reads as zeros past it (W21). The unnamed
+  stream of a deduplicated, HSM, Single Instance Storage or container-layer
+  file, or of a placeholder whose content is not all present, now fails to read
+  with `ErrContentElsewhere`, where it read as zeros (W22). A report lists that
+  stream as unreadable, with `content_elsewhere` true in its JSON; the field is
+  left out when false, so a report of a volume with no such file is unchanged.
+- `WriteDataRuns` writes nothing when it refuses a write; it used to write the
+  runs before the one it refused. Runs that end before the write does now give
+  `ErrStreamUnaddressable` rather than `io.EOF` (W20). `File.WriteAt` also
+  refuses a write past the valid data length (W21), and a write to a stream
+  that is not the file's content (W22, W23).
+- A file whose `$REPARSE_POINT` cannot be read or parsed now fails to read its
+  unnamed stream with that error (W23).
+- `File.ReadAt` and `ReadAll` now refuse a file whose content is not to be had
+  (W22 to W24) at any offset. A read at or past its size used to return
+  `io.EOF`, and `ReadAll` of one whose size was 0 returned nothing.
+- `SkipPartialRecord` now also covers a live file without a usable
+  `$STANDARD_INFORMATION` (W16), or without its unnamed `$DATA` (W24). Its
+  `err` then matches `ErrInvalidStandardInformation` or `ErrDataStreamLost`
+  rather than `ErrIncompleteAttributeList`, or several when several parts are
+  lost, so a caller that read every partial record as an incomplete merge
+  should check which. The parent-link fallback and `VerifyReparseIndex` read
+  only names and reparse points, and are not affected.
+- `EachSecurityDescriptor` now delivers the descriptors it could read before
+  it reports what it could not; before, any read failure in `$SDS` delivered
+  nothing.
+- `SkipReason` now also names what the change journal and `$Secure` walks pass
+  over, and gains `SkipTruncatedRecord`. A caller that maps reasons should
+  treat one it does not know as damage, as before.
 
 ### Added
 
@@ -99,12 +363,43 @@ v0.3.6.
 - `MFTRunCoverageError`, `ErrIncompleteAttributeList`, `ErrInvalidMFTBitmap`,
   and `ErrMFTEntryBlank`, `ErrMFTEntryBAAD` and `ErrMFTEntryUnaddressable`, the
   last three wrapping `ErrInvalidMFTEntry`.
+- `USNWalkConfig`, with `EachUSNRecordWithConfig` for a buffer and
+  `(*Volume).EachUSNRecordWithConfig` for a volume. `OnSkip` receives each
+  lost stretch's offset and length in `$J`.
+- `SecurityWalkConfig` and `(*Volume).EachSecurityDescriptorWithConfig`, whose
+  `OnSkip` receives each lost security ID.
+- `StreamError`, a lost stretch of a stream with its offset, length and
+  reason; `ErrStreamUnaddressable`, which wraps `ErrInvalidDataRun`;
+  `SecurityDescriptorError`; `ErrInvalidSecurityIndex`; and the reason
+  `SkipTruncatedRecord` (`truncated-record`), for a record the end of the
+  journal cuts off.
+- `ErrForeignExtensionRecord` (W15), and `ErrInvalidStandardInformation` (W16),
+  which wraps `ErrInvalidAttribute`.
+- `ErrIncompleteFragments` (W17), which wraps `ErrInvalidDataRun`.
+- `ErrContentElsewhere` and `FileReadSupport.ContentElsewhere` (W22), the file
+  attribute `FileAttrRecallOnDataAccess`, and the reparse tags
+  `ReparsePointHSM2`, `ReparsePointWCI1`, `ReparsePointProjFS`,
+  `ReparsePointStorageSync` and `ReparsePointOneDrive`, which `TagName` now
+  names.
+- `ErrDataStreamLost` (W24).
 
 ### Documented
 
 - The README's new section "Walks that account for every record" covers the
   contract, the reasons and which of them deliver the record, the bitmap rule
-  and its limit, and the three-way lookup by record number.
+  and its limit, and the three-way lookup by record number. It ends with a
+  table of what every other walk promises.
+- The README's change journal and access control sections give each walk's
+  reasons and what `err` matches. The transaction log section says why that
+  walk is best effort, and the error handling section covers reads that come
+  back short.
+- The README says what a record delivered whole holds, how a report flags an
+  incomplete fragment map, and that the volume `Name` is still filled best
+  effort, empty when `$Volume` cannot be read.
+- The README's fragmentation section gives the `ErrIncompleteFragments`
+  contract, and the error handling section covers reads that the volume's
+  bounds or a short run list stop. `ErrInvalidCluster`'s doc now says what it
+  covers.
 
 ### Tests
 
@@ -129,6 +424,92 @@ v0.3.6.
 - The reachable zeroed INDX block, and the torn reparse-point record.
 - Fuzz target `FuzzWalkMFTStrict`, and `TestCorpusStrictWalkIsClean` for a
   real volume.
+- The change journal: every stretch reason from a buffer and from a volume (an
+  unreadable cluster and a short run list), a healthy journal that reports
+  nothing, and a journal split into two pieces at every byte that still reads
+  whole (`TestUSNWalkSplitsAnywhere`, which replaces
+  `TestWalkUSNRecordsCarriesAcrossChunkBoundary` along with the internal
+  function it called).
+- The transaction log: an unreadable page and a short run list now fail, and a
+  readable log walks as before.
+- `$Secure`: an unreadable first copy read from its mirror, an unreadable
+  mirror and a short run list that fail, a descriptor the scan steps over found
+  through `$SII`, damaged told from absent, every reason, `$SII` as the
+  authority, an unusable `$SII` (missing, key and header disagreeing, an ID
+  listed twice), and concurrent walks with separate callbacks.
+- `ReadDir`: lost records in the parent-link fallback and in the zero-size
+  check, a free record that stays silent in both, and a missing `$MFT`
+  `$BITMAP`, which the fallback reports and the size check takes as a blank
+  record never written.
+- Reads past the end of the image, and an `IndexBitmap` whose second run will
+  not read or whose runs end early.
+- Extension records that name another file, none, or the file under another
+  sequence number, for a live file and for the `$MFT` (`mft-coverage`); for a
+  deleted file, records taken over as a base and by another file, and one not
+  reused, which still merges though the file's sequence number has moved on.
+  `TestCorpusAttributeListResolves` checks a Windows-written file with 24 hard
+  links, which `make_corpus.ps1` now creates, and needs the corpus regenerated.
+- A live file's `$STANDARD_INFORMATION` cut short, non-resident and missing,
+  through every walk; one that has also lost an extension record, reported
+  once; an extension record and a record free by its header, which have none
+  to lose; the parent-link fallback and `VerifyReparseIndex`, which a lost one
+  does not fail; and `GetStandardInformation` and `File.SecurityDescriptor`
+  telling damage from absence. `FuzzWalkMFTStrict` adds a seed with one cut
+  short and holds the walk to the new rule.
+- Fuzz targets `FuzzEachUSNRecordAccounts` and `FuzzSecurityWalkAccounts`.
+  `OnSkip` never changes what is delivered. Stretches of `$J` are never empty,
+  never overlap and come in order, and every ID `$SII` lists is delivered or
+  skipped exactly once. `StopOnReadError` returns nil exactly when `OnSkip`
+  would not be called. The default `$Secure` walk fails exactly when part of
+  `$SDS` would not read, and `SecurityDescriptorByID` agrees with the walk.
+- Runs that end before the stream, read plain and compressed, and a
+  non-resident `$SECURITY_DESCRIPTOR` cut short (W18). Runs that start past the
+  volume, cross its end, start before cluster 0 or overflow, through
+  `ReadDataRuns`, `ReadAt`, `ReadClusters`, a `$MFT` record past the volume and
+  a `$J` run past it (W19). Every incomplete fragment map, and reports with and
+  without the options, including a file that has also lost its
+  `$STANDARD_INFORMATION` (W17).
+- Fuzz target `FuzzRunListStaysInTheVolume`: a fragment map returned with no
+  error tiles the stream exactly and stays inside the volume, a read that
+  returns no error is never short, and no read reaches past the volume. It also
+  fuzzes the valid data length, past which every byte read must be zero, and
+  writes, which never reach past the volume and write nothing when refused.
+- Writes through runs that cross the volume's end, lie past it, start before
+  cluster 0, overflow, end early or turn sparse, directly and through
+  `File.WriteAt` on an image, each leaving the disk byte for byte as it was, and
+  a healthy write across two runs (W20). Reads past the valid data length,
+  plain, compressed and as an attribute value, a short run list past it, and
+  writes across it and below it (W21). Each kind of file whose content is
+  elsewhere, through reads, `ReadSupport`, `Streams` and writes; placeholders
+  whose content is all present, a file offline with no reparse point, and a
+  symbolic link, which still read; a named stream on a deduplicated file (W22);
+  and reparse points that are unreadable, have no runs, or are too short to
+  parse (W23).
+- A file with no `$DATA` whose `$FILE_NAME` gives a size, one with only an
+  alternate stream, and one whose unnamed `$DATA` was in a torn extension
+  record, through reads, `ReadSupport`, `Streams`, `Fragments`, `Size`, writes,
+  reports, `ReadDir` sizes and every walk; placeholders with no unnamed stream;
+  and files with no `$DATA` and nothing saying they had one, which still read
+  as empty, or as their first named stream in record order (W24).
+  `FuzzWalkMFTStrict` adds seeds for a lost stream and holds the walk to the
+  new rule.
+- `buildTestMFTRecord` now gives its `$FILE_NAME` sizes of 0, as Windows writes
+  for a new file, rather than 4096: with no `$DATA` beside them, 4096 is the
+  damage W24 reports.
+- The past-the-image tests now cut the image inside the volume, since a run
+  past the volume is now refused before the image is read.
+- `TestCorpusReportMatchesWalk` matches files by record rather than by name. A
+  report lists a hard-linked file once, under one of its names, so the corpus's
+  new hard links failed it; and a name found anywhere in the report could hide
+  a file missing from it.
+- Checkpoints that reuse a slot for another attribute or leave it unnamed, a
+  names dump after a table dump the log clipped, and a checkpoint whose names
+  dump the log lacks (W25). `TestCorpusResolvesTargetAttribute` accepts
+  `$ATTRIBUTE_LIST`, which a Windows 10 system volume holds open.
+- The corpus tests passed on six NTFS volumes Windows wrote: the system and
+  recovery volumes of Windows 10 20H2 and Windows Server 2016, and two Windows
+  10 data volumes. The strict walk skipped none of the 93,604 and 106,265
+  records on the two system volumes.
 
 ## v0.3.6
 

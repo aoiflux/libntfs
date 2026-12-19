@@ -310,7 +310,10 @@ func TestAllocatedFragmentsDropHoles(t *testing.T) {
 		t.Fatalf("expected 2 fragments before filtering, got %d", len(all))
 	}
 
-	allocated := vol.allocatedFragments(f.dataAttr)
+	allocated, err := vol.allocatedFragments(f.dataAttr)
+	if err != nil {
+		t.Fatalf("allocatedFragments failed: %v", err)
+	}
 	if len(allocated) != 1 {
 		t.Fatalf("expected 1 allocated fragment, got %d: %+v", len(allocated), allocated)
 	}

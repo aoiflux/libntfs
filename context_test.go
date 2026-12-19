@@ -20,7 +20,7 @@ import (
 // not mid-record.
 
 // TestEachUSNRecordContextCancellation covers the buffer walk. The callback
-// count is the real assertion: walkUSNRecords primes its step counter so the
+// count is the real assertion: newUSNWalk primes its step counter so the
 // first iteration checks, and without that priming only journals longer than
 // usnCancelCheckInterval steps would cancel at all.
 func TestEachUSNRecordContextCancellation(t *testing.T) {

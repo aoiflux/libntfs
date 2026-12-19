@@ -109,6 +109,31 @@ func walkSkipPartialRecord(t testing.TB, entryNum uint64) []byte {
 	)
 }
 
+// walkSkipFileWithSI builds in-use file record entryNum, named after its
+// number, holding si as its $STANDARD_INFORMATION, or none when si is nil.
+func walkSkipFileWithSI(t testing.TB, entryNum uint64, si []byte) []byte {
+	t.Helper()
+	var attrs [][]byte
+	if si != nil {
+		attrs = append(attrs, si)
+	}
+	attrs = append(attrs, testFileNameAttr(1, MFTEntryRoot, fmt.Sprintf("f%d", entryNum), NamespaceWin32))
+	return testRawMFTRecord(t, 1, MFTFlagInUse, 0, attrs...)
+}
+
+// shortStandardInfoAttr is a $STANDARD_INFORMATION cut off inside the 48 bytes
+// every one holds, part way through the file attributes.
+func shortStandardInfoAttr() []byte {
+	const cutShort = 34
+	return buildResidentAttr(AttrTypeStandardInfo, 0, testStandardInfoValue()[:cutShort])
+}
+
+// nonResidentStandardInfoAttr is a $STANDARD_INFORMATION stored outside the
+// record, which NTFS never does: its value is in no cluster at all.
+func nonResidentStandardInfoAttr(t testing.TB) []byte {
+	return buildNonResidentExtent(t, AttrTypeStandardInfo, 0, 0, 0, nil, 4096, 72)
+}
+
 // walkSkipWalker runs one of the record walks, calling got for each record it
 // delivers, in delivery order.
 type walkSkipWalker struct {
@@ -237,9 +262,9 @@ func requirePrefixBefore(t *testing.T, got, want []uint64, entryNum uint64) {
 var errStopWalk = errors.New("stop the walk")
 
 // TestWalkSkipReasons covers NTFS-W2 for every reason a live record can be
-// lost, through every walk: the default walk passes over it as v0.3.6 did,
-// StopOnReadError refuses it, OnSkip reports it once, and an OnSkip error comes
-// back unchanged.
+// lost, and NTFS-W16 for each way its $STANDARD_INFORMATION can be, through
+// every walk: the default walk passes over it as v0.3.6 did, StopOnReadError
+// refuses it, OnSkip reports it once, and an OnSkip error comes back unchanged.
 func TestWalkSkipReasons(t *testing.T) {
 	targetOffset := mftRecordOffset(walkSkipGeometry, walkSkipTarget)
 	replace := func(record func(t testing.TB) []byte) func(t testing.TB, records map[uint64][]byte) {
@@ -299,6 +324,45 @@ func TestWalkSkipReasons(t *testing.T) {
 			damage:    replace(func(t testing.TB) []byte { return walkSkipPartialRecord(t, walkSkipTarget) }),
 			reason:    SkipPartialRecord,
 			match:     ErrIncompleteAttributeList,
+			delivered: true,
+		},
+		// Up to v0.3.6 a live file whose $STANDARD_INFORMATION was lost was
+		// delivered whole, and read as a file with no timestamps; a caller
+		// comparing two states saw its times change to zero (NTFS-W16).
+		{
+			name:      "standard information cut short",
+			damage:    replace(func(t testing.TB) []byte { return walkSkipFileWithSI(t, walkSkipTarget, shortStandardInfoAttr()) }),
+			reason:    SkipPartialRecord,
+			match:     ErrInvalidStandardInformation,
+			delivered: true,
+		},
+		{
+			name: "standard information non-resident",
+			damage: replace(func(t testing.TB) []byte {
+				return walkSkipFileWithSI(t, walkSkipTarget, nonResidentStandardInfoAttr(t))
+			}),
+			reason:    SkipPartialRecord,
+			match:     ErrInvalidStandardInformation,
+			delivered: true,
+		},
+		{
+			name:      "standard information missing",
+			damage:    replace(func(t testing.TB) []byte { return walkSkipFileWithSI(t, walkSkipTarget, nil) }),
+			reason:    SkipPartialRecord,
+			match:     ErrInvalidStandardInformation,
+			delivered: true,
+		},
+		// Up to v0.3.6 a live file whose record held no unnamed $DATA, though
+		// its $FILE_NAME gave it a size, was delivered whole and read as empty
+		// (NTFS-W24).
+		{
+			name: "data stream lost",
+			damage: replace(func(t testing.TB) []byte {
+				return buildTestMFTRecord(t, testRecordOpts{sequenceNum: 1, flags: MFTFlagInUse, name: "f40",
+					namespace: NamespaceWin32, fileNameSize: testClusterSize})
+			}),
+			reason:    SkipPartialRecord,
+			match:     ErrDataStreamLost,
 			delivered: true,
 		},
 	}
@@ -379,6 +443,87 @@ func TestWalkSkipReasons(t *testing.T) {
 				requirePrefixBefore(t, res.delivered, want, walkSkipTarget)
 			})
 		}
+	}
+}
+
+// TestWalkStandardInformationOnlyOnLiveFiles covers where NTFS-W16 stops. Only
+// a file has a $STANDARD_INFORMATION to lose: an extension record carries none,
+// and a record whose own header says it is free holds no file, even when the
+// $MFT $BITMAP marks it in use. Neither is reported.
+func TestWalkStandardInformationOnlyOnLiveFiles(t *testing.T) {
+	const (
+		extension = walkSkipTarget     // an in-use extension record of the file after it
+		unmarked  = walkSkipTarget + 2 // in use by the bitmap, free by its header
+	)
+	records := walkSkipRecordSet(t)
+	records[extension] = testRawMFTRecord(t, 1, MFTFlagInUse, MakeFileReference(extension+1, 1),
+		buildResidentAttr(AttrTypeData, 0, []byte("held for record 41")))
+	records[unmarked] = testRawMFTRecord(t, 1, 0, 0,
+		testFileNameAttr(1, MFTEntryRoot, fmt.Sprintf("f%d", unmarked), NamespaceWin32))
+	image := buildWalkSkipImage(t, records)
+
+	for _, w := range walkSkipWalkers() {
+		t.Run(w.name, func(t *testing.T) {
+			v, err := Open(&faultyReaderAt{data: image})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer v.Close()
+
+			plain := runWalk(v, w, WalkConfig{}, false, nil)
+			if plain.err != nil {
+				t.Fatalf("default walk: %v", plain.err)
+			}
+			strict := runWalk(v, w, WalkConfig{StopOnReadError: true}, false, nil)
+			if strict.err != nil || !slices.Equal(strict.delivered, plain.delivered) {
+				t.Fatalf("StopOnReadError walk = %v delivering %v, want nil delivering %v",
+					strict.err, strict.delivered, plain.delivered)
+			}
+			reported := runWalk(v, w, WalkConfig{}, true, nil)
+			if reported.err != nil || len(reported.skips) != 0 || !slices.Equal(reported.delivered, plain.delivered) {
+				t.Fatalf("OnSkip walk = %v reporting %+v delivering %v, want nil, no reports, delivering %v",
+					reported.err, reported.skips, reported.delivered, plain.delivered)
+			}
+		})
+	}
+}
+
+// TestWalkReportsBothLostPartsOnce covers a live file that has lost both an
+// extension record and its $STANDARD_INFORMATION. A walk reports each record
+// once, so the one report says both, and StopOnReadError still fails with an
+// *MFTError naming the record.
+func TestWalkReportsBothLostPartsOnce(t *testing.T) {
+	list := slices.Concat(
+		testAttrListEntry(AttrTypeFileName, "", 0, MakeFileReference(walkSkipTarget, 1), 1),
+		testAttrListEntry(AttrTypeFileName, "", 0, MakeFileReference(walkSkipBlankFree, 1), 0),
+	)
+	records := walkSkipRecordSet(t)
+	records[walkSkipTarget] = testRawMFTRecord(t, 1, MFTFlagInUse, 0,
+		testFileNameAttr(1, MFTEntryRoot, fmt.Sprintf("f%d", walkSkipTarget), NamespaceWin32),
+		buildResidentAttr(AttrTypeAttributeList, 2, list))
+	image := buildWalkSkipImage(t, records)
+
+	for _, w := range walkSkipWalkers() {
+		t.Run(w.name, func(t *testing.T) {
+			v, err := Open(&faultyReaderAt{data: image})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer v.Close()
+
+			res := runWalk(v, w, WalkConfig{}, true, nil)
+			if res.err != nil || len(res.skips) != 1 || res.skips[0].reason != SkipPartialRecord {
+				t.Fatalf("OnSkip walk = %v reporting %+v, want nil and one partial-record report", res.err, res.skips)
+			}
+			for _, match := range []error{ErrIncompleteAttributeList, ErrInvalidStandardInformation} {
+				requireSkipError(t, res.skips[0].err, walkSkipTarget, match)
+			}
+
+			res = runWalk(v, w, WalkConfig{StopOnReadError: true}, false, nil)
+			if me, ok := res.err.(*MFTError); !ok || me.Entry != walkSkipTarget {
+				t.Fatalf("StopOnReadError walk = %v (%T), want an *MFTError naming record %d", res.err, res.err, walkSkipTarget)
+			}
+		})
 	}
 }
 

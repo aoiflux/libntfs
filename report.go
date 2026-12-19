@@ -2,6 +2,7 @@ package libntfs
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -148,6 +149,11 @@ func (v *Volume) ReportContext(ctx context.Context) (*NTFSReport, error) {
 // cannot do so returns an error and no report. OnSkip hears of a live system
 // record too, although the report does not list records 0 to 11, because a lost
 // system directory such as $Extend changes the paths of the files it does list.
+//
+// A report also maps each file onto the volume, so with either option a live
+// file whose fragment map is not whole (see [Volume.AttributeFragments]) is
+// [SkipPartialRecord] too, and is listed with the fragments its run list gives,
+// as a report without them lists it.
 func (v *Volume) ReportWithConfig(ctx context.Context, cfg WalkConfig) (*NTFSReport, error) {
 	if v.IsClosed() {
 		return nil, ErrVolumeClosed
@@ -184,7 +190,19 @@ func (v *Volume) ReportWithConfig(ctx context.Context, cfg WalkConfig) (*NTFSRep
 	}
 
 	// Pass 2: emit one NTFSFile per user-space MFT entry that carries a name.
-	err = v.walkMFT(ctx, cfg, idx.path, func(entryNum uint64, e *MFTEntry) error {
+	view := mftWalkView{pathOf: idx.path, toCaller: true, fragmentsLost: func(entryNum uint64, e *MFTEntry) error {
+		meta, listed := idx.meta[entryNum]
+		if entryNum <= MFTEntryExtend || !listed {
+			return nil
+		}
+		_, err := v.reportFragments(meta, e)
+		if errors.Is(err, ErrVolumeClosed) {
+			// Not a part of the record lost: describing it fails the report.
+			return nil
+		}
+		return err
+	}}
+	err = v.walkMFT(ctx, cfg, view, func(entryNum uint64, e *MFTEntry) error {
 		// The 12 reserved system metadata entries (0–11) are not listed.
 		if entryNum <= MFTEntryExtend {
 			return nil
@@ -193,7 +211,11 @@ func (v *Volume) ReportWithConfig(ctx context.Context, cfg WalkConfig) (*NTFSRep
 		if !ok {
 			return nil
 		}
-		report.Files = append(report.Files, v.describeEntry(entryNum, meta, idx, e))
+		file, err := v.describeEntry(entryNum, meta, idx, e)
+		if err != nil {
+			return err
+		}
+		report.Files = append(report.Files, file)
 		return nil
 	})
 	if err != nil {
@@ -203,8 +225,9 @@ func (v *Volume) ReportWithConfig(ctx context.Context, cfg WalkConfig) (*NTFSRep
 	return report, nil
 }
 
-// describeEntry turns one MFT record into its report entry.
-func (v *Volume) describeEntry(entryNum uint64, meta pathMeta, idx *pathIndex, entry *MFTEntry) NTFSFile {
+// describeEntry turns one MFT record into its report entry. It fails only on a
+// closed volume.
+func (v *Volume) describeEntry(entryNum uint64, meta pathMeta, idx *pathIndex, entry *MFTEntry) (NTFSFile, error) {
 	fileType := "file"
 	if meta.isDir {
 		fileType = "directory"
@@ -219,8 +242,9 @@ func (v *Volume) describeEntry(entryNum uint64, meta pathMeta, idx *pathIndex, e
 		ParentSequence:  meta.parentSeq,
 		IsDeleted:       !entry.IsInUse(),
 		HardLinkCount:   entry.HardLinkCount,
-		Streams:         v.streamsFromEntry(entryNum, entry, v.resolveWOF(entry)),
 	}
+	content := v.resolveContent(entry)
+	ntfsFile.Streams = v.streamsFromEntry(entryNum, entry, content)
 
 	// A record with no readable $STANDARD_INFORMATION still belongs in the
 	// report; it simply has no timestamps to contribute.
@@ -234,26 +258,51 @@ func (v *Volume) describeEntry(entryNum uint64, meta pathMeta, idx *pathIndex, e
 		}
 	}
 
+	if contentStreamMissing(entry, content) {
+		// There is no size or layout to give, and the fallback to a named
+		// stream would give an alternate stream's as the file's.
+		return ntfsFile, nil
+	}
+
 	dataAttr := entry.FindPrimaryDataAttribute()
 	if dataAttr == nil {
-		return ntfsFile
+		return ntfsFile, nil
 	}
 
 	if dataAttr.Resident != nil {
 		ntfsFile.Size = int64(len(dataAttr.Resident.Value))
-		return ntfsFile
+		return ntfsFile, nil
 	}
 
 	if dataAttr.NonResident != nil {
 		ntfsFile.Size = int64(dataAttr.NonResident.RealSize)
-		if !meta.isDir {
-			frags := v.allocatedFragments(dataAttr)
-			ntfsFile.Fragments = frags
-			ntfsFile.IsFragmented = len(frags) > 1
+		frags, err := v.reportFragments(meta, entry)
+		if errors.Is(err, ErrVolumeClosed) {
+			return ntfsFile, err
 		}
+		// Any other error leaves the fragments the run list gives, which a
+		// report has always listed. A report keeping the walk guarantees has
+		// already reported the map as incomplete (SkipPartialRecord); one
+		// without them fills this field best effort.
+		ntfsFile.Fragments = frags
+		ntfsFile.IsFragmented = len(frags) > 1
 	}
 
-	return ntfsFile
+	return ntfsFile, nil
+}
+
+// reportFragments returns the fragments a report lists for a record: those of
+// its primary $DATA when that is non-resident and the record is no directory,
+// holes left out, or none. With an error saying why the map is not whole, it
+// returns the fragments the run list gives.
+func (v *Volume) reportFragments(meta pathMeta, entry *MFTEntry) ([]FileFragment, error) {
+	attr := entry.FindPrimaryDataAttribute()
+	// A file whose unnamed stream is lost has no layout to list; a walk keeping
+	// its guarantees reports the loss itself, once (mftWalk.partLost).
+	if meta.isDir || attr == nil || attr.NonResident == nil || dataStreamLost(entry) != nil {
+		return nil, nil
+	}
+	return v.allocatedFragments(attr)
 }
 
 // getVolumeName reads the $VOLUME_NAME attribute from the $Volume MFT entry.
@@ -281,12 +330,10 @@ func (v *Volume) getVolumeName() string {
 // allocatedFragments returns only the fragments that occupy disk, dropping
 // sparse holes. The report describes physical regions of the volume, so a hole
 // has nothing to contribute to it; callers needing the full stream map, holes
-// included, should use (*File).Fragments.
-func (v *Volume) allocatedFragments(attr *Attribute) []FileFragment {
+// included, should use (*File).Fragments. The error is AttributeFragments',
+// returned with what it gave.
+func (v *Volume) allocatedFragments(attr *Attribute) ([]FileFragment, error) {
 	all, err := v.AttributeFragments(attr)
-	if err != nil {
-		return nil
-	}
 
 	frags := make([]FileFragment, 0, len(all))
 	for _, frag := range all {
@@ -296,5 +343,5 @@ func (v *Volume) allocatedFragments(attr *Attribute) []FileFragment {
 		frags = append(frags, frag)
 	}
 
-	return frags
+	return frags, err
 }

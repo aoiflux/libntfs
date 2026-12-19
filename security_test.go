@@ -257,7 +257,7 @@ func TestParseSDSStreamDedupesMirroredEntries(t *testing.T) {
 	// The mirror copy repeats both entries; they must not be double counted.
 	sds = append(sds, buildSDSEntry(256, 0, first)...)
 
-	descriptors := parseSDSStream(sds)
+	descriptors, _ := parseSDSStream(sds)
 	if len(descriptors) != 2 {
 		t.Fatalf("expected 2 descriptors, got %d", len(descriptors))
 	}
@@ -283,7 +283,7 @@ func TestParseSDSStreamSkipsDamagedEntries(t *testing.T) {
 	// A healthy entry after the damage, which must still be found.
 	sds = append(sds, buildSDSEntry(901, uint64(len(sds)), good)...)
 
-	descriptors := parseSDSStream(sds)
+	descriptors, _ := parseSDSStream(sds)
 	if _, found := descriptors[901]; !found {
 		t.Fatalf("expected to recover security ID 901 after damage, got %v", descriptors)
 	}

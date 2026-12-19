@@ -3,6 +3,7 @@ package libntfs
 import (
 	"fmt"
 	"math"
+	"math/bits"
 )
 
 // FileFragment describes a contiguous region of a stream.
@@ -66,6 +67,9 @@ type FileFragment struct {
 // A file with no $DATA attribute returns no fragments and no error, matching
 // ReadAt's treatment of it as empty.
 //
+// A map that does not place the whole stream inside the volume comes back with
+// an error matching [ErrIncompleteFragments]; see [Volume.AttributeFragments].
+//
 // Compressed streams are a documented exception to the two-axis contract: their
 // data runs describe compression units, not a byte-for-byte map of decompressed
 // content. For a compressed stream the fragments describe the physical
@@ -78,6 +82,10 @@ func (f *File) Fragments() ([]FileFragment, error) {
 	}
 
 	if f.dataAttr == nil {
+		if f.content.dataLost() {
+			// No fragments is not the map of a stream that should be there.
+			return nil, fmt.Errorf("%w: %w", ErrIncompleteFragments, f.content.err)
+		}
 		return nil, nil
 	}
 
@@ -114,6 +122,15 @@ func (f *File) IsFragmented() bool {
 // It is the escape hatch for streams that are not reachable as a File — $Bitmap,
 // $Secure:$SDS, $UsnJrnl:$J, a non-resident $EA — and the shared implementation
 // behind (*File).Fragments.
+//
+// A non-resident attribute's map is whole, or comes back with an error matching
+// [ErrIncompleteFragments] that says why not. Its runs may end before the
+// stream does, and the error then also matches [ErrStreamUnaddressable]; a run
+// may lie outside the volume, matching [ErrInvalidCluster]; or a length or the
+// declared size may be past what the arithmetic holds, matching
+// [ErrInvalidDataRun]. The fragments the run list gives come back with that
+// error, so a caller can see what it claims, but they are not the stream's
+// layout.
 func (v *Volume) AttributeFragments(attr *Attribute) ([]FileFragment, error) {
 	if v.IsClosed() {
 		return nil, ErrVolumeClosed
@@ -128,7 +145,7 @@ func (v *Volume) AttributeFragments(attr *Attribute) ([]FileFragment, error) {
 	}
 
 	if attr.NonResident != nil {
-		return v.nonResidentFragments(attr), nil
+		return v.nonResidentFragments(attr)
 	}
 
 	return nil, fmt.Errorf("%w: attribute is neither resident nor non-resident",
@@ -173,21 +190,29 @@ func (v *Volume) residentFragments(attr *Attribute) ([]FileFragment, error) {
 }
 
 // nonResidentFragments walks a run-list into fragments, clamping the last run to
-// the stream's real size so allocation slack is not reported as content.
-func (v *Volume) nonResidentFragments(attr *Attribute) []FileFragment {
+// the stream's real size so allocation slack is not reported as content. The
+// error says why the map is not whole, as AttributeFragments describes.
+func (v *Volume) nonResidentFragments(attr *Attribute) ([]FileFragment, error) {
 	nonResident := attr.NonResident
 	bytesPerCluster := int64(v.bytesPerCluster)
+
+	if nonResident.RealSize > math.MaxInt64 {
+		return nil, fmt.Errorf("%w: %w: the stream declares %d bytes, more than one can hold",
+			ErrIncompleteFragments, ErrInvalidDataRun, nonResident.RealSize)
+	}
+	size := int64(nonResident.RealSize)
 
 	// A compressed run-list maps compression units rather than stream bytes, so
 	// RealSize is not an upper bound on it and clamping to RealSize would drop
 	// real allocation. Report the whole physical layout instead.
-	limit := int64(nonResident.RealSize)
+	limit := size
 	if attr.IsCompressed() {
 		limit = math.MaxInt64
 	}
 
 	fragments := make([]FileFragment, 0, len(nonResident.DataRuns))
 	fileOffset := int64(0)
+	var lost error // the first reason the map is not whole
 
 	for _, run := range nonResident.DataRuns {
 		if fileOffset >= limit {
@@ -195,8 +220,15 @@ func (v *Volume) nonResidentFragments(attr *Attribute) []FileFragment {
 			break
 		}
 
-		length := int64(run.LengthClusters) * bytesPerCluster
-		if length <= 0 {
+		hi, runBytes := bits.Mul64(run.LengthClusters, uint64(bytesPerCluster))
+		if hi != 0 || runBytes > uint64(math.MaxInt64-fileOffset) {
+			// No run after this one can be placed in the stream.
+			lost = fmt.Errorf("%w: a run %d clusters long overflows the stream's byte offsets",
+				ErrInvalidDataRun, run.LengthClusters)
+			break
+		}
+		length := int64(runBytes)
+		if length == 0 {
 			continue
 		}
 
@@ -213,6 +245,9 @@ func (v *Volume) nonResidentFragments(attr *Attribute) []FileFragment {
 		// A sparse run occupies no disk, so its offsets stay at the zero
 		// sentinel rather than gaining the base like a real location would.
 		if !run.IsSparse {
+			if _, inside := v.bytesInVolume(run.StartCluster, 0, uint64(length)); inside < uint64(length) && lost == nil {
+				lost = v.runOutsideVolumeError(run)
+			}
 			fragment.StartOffset = v.baseOffset + run.StartCluster*bytesPerCluster
 			fragment.EndOffset = fragment.StartOffset + length
 		}
@@ -221,5 +256,12 @@ func (v *Volume) nonResidentFragments(attr *Attribute) []FileFragment {
 		fileOffset += length
 	}
 
-	return fragments
+	if lost == nil && fileOffset < size {
+		lost = fmt.Errorf("%w: the stream declares %d bytes and its runs end at %d",
+			ErrStreamUnaddressable, size, fileOffset)
+	}
+	if lost != nil {
+		return fragments, fmt.Errorf("%w: %w", ErrIncompleteFragments, lost)
+	}
+	return fragments, nil
 }

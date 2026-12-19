@@ -92,8 +92,15 @@ func hardLinkedList() []byte {
 // $ATTRIBUTE_LIST attribute.
 func hardLinkedBase(t testing.TB, listAttr []byte) []byte {
 	t.Helper()
+	return hardLinkedBaseAs(t, 1, MFTFlagInUse, listAttr)
+}
+
+// hardLinkedBaseAs is hardLinkedBase with the record's sequence number and
+// header flags.
+func hardLinkedBaseAs(t testing.TB, seq, flags uint16, listAttr []byte) []byte {
+	t.Helper()
 	stamp := time.Date(2024, 5, 6, 7, 8, 9, 0, time.UTC)
-	return testRawMFTRecord(t, 1, MFTFlagInUse, 0,
+	return testRawMFTRecord(t, seq, flags, 0,
 		buildResidentAttr(AttrTypeStandardInfo, 0, buildStandardInfoAttrValue(
 			stamp, stamp, stamp, stamp, FileAttrArchive, 0)),
 		testFileNameAttr(1, MFTEntryRoot, "one", NamespaceWin32),
@@ -105,9 +112,28 @@ func hardLinkedBase(t testing.TB, listAttr []byte) []byte {
 // "three".
 func hardLinkedExt(t testing.TB) []byte {
 	t.Helper()
-	return testRawMFTRecord(t, 1, MFTFlagInUse, MakeFileReference(hardLinkBase, 1),
+	return hardLinkedExtAs(t, 1, MFTFlagInUse, MakeFileReference(hardLinkBase, 1))
+}
+
+// hardLinkedExtAs is hardLinkedExt with the record's sequence number, header
+// flags and base record reference.
+func hardLinkedExtAs(t testing.TB, seq, flags uint16, baseRef uint64) []byte {
+	t.Helper()
+	return testRawMFTRecord(t, seq, flags, baseRef,
 		testFileNameAttr(0, MFTEntryRoot, "two", NamespaceWin32),
 		testFileNameAttr(1, MFTEntryRoot, "three", NamespacePOSIX),
+	)
+}
+
+// reusedHardLinkExt is record 31 after another file has taken it over, here as
+// a record of its own (baseRef 0) or as an extension of another file. It holds
+// that file's attributes, among them a $FILE_NAME a merge that does not check
+// the header would take for one of the hard-linked file's names.
+func reusedHardLinkExt(t testing.TB, baseRef uint64) []byte {
+	t.Helper()
+	return testRawMFTRecord(t, 2, MFTFlagInUse, baseRef,
+		testStandardInfoAttr(),
+		testFileNameAttr(1, MFTEntryRoot, "newcomer.txt", NamespaceWin32),
 	)
 }
 
@@ -254,6 +280,26 @@ func TestAttributeListErrorReportsIncompleteMerge(t *testing.T) {
 				testFileNameAttr(0, MFTEntryRoot, "two", NamespaceWin32))),
 			names: []string{"one", "two"},
 		},
+		// Nothing checked that an extension record names the file whose list
+		// points at it, so whatever the record held was merged (NTFS-W15).
+		{
+			name:  "extension record taken over as another file's base record",
+			image: withExt(reusedHardLinkExt(t, 0)),
+			names: []string{"one"},
+			cause: ErrForeignExtensionRecord,
+		},
+		{
+			name:  "extension record taken over by another file",
+			image: withExt(reusedHardLinkExt(t, MakeFileReference(hardLinkExt+1, 1))),
+			names: []string{"one"},
+			cause: ErrForeignExtensionRecord,
+		},
+		{
+			name:  "extension record of an earlier file in the base's record",
+			image: withExt(hardLinkedExtAs(t, 1, MFTFlagInUse, MakeFileReference(hardLinkBase, 7))),
+			names: []string{"one"},
+			cause: ErrForeignExtensionRecord,
+		},
 		{
 			name:  "list entry names the $MFT's record",
 			image: withList(buildResidentAttr(AttrTypeAttributeList, 2, strayList)),
@@ -340,5 +386,64 @@ func requireIncompleteAttributeList(t *testing.T, err error, base uint64, cause 
 	}
 	if cause != nil && !errors.Is(err, cause) {
 		t.Fatalf("AttributeListError = %v, want it to carry %v", err, cause)
+	}
+}
+
+// TestAttributeListOfDeletedFile covers NTFS-W15 where a healthy volume meets
+// it. Deleting a file frees its extension records, and a later file may take
+// one over; up to v0.3.6 the deleted file then merged what the record held,
+// and was listed under the newcomer's name. An extension record not yet reused
+// still names the file and is merged, even though the file's own sequence
+// number has moved on since it was written.
+func TestAttributeListOfDeletedFile(t *testing.T) {
+	const deletedSeq = 2 // one past the sequence number the extension record names
+	tests := []struct {
+		name  string
+		ext   []byte
+		names []string
+		cause error // nil when the merge is whole
+	}{
+		{
+			name:  "extension record not reused",
+			ext:   hardLinkedExtAs(t, deletedSeq, 0, MakeFileReference(hardLinkBase, 1)),
+			names: []string{"one", "two", "three"},
+		},
+		{
+			name:  "extension record reused as a base record",
+			ext:   reusedHardLinkExt(t, 0),
+			names: []string{"one"},
+			cause: ErrForeignExtensionRecord,
+		},
+		{
+			name:  "extension record reused by another file",
+			ext:   reusedHardLinkExt(t, MakeFileReference(hardLinkExt+1, 1)),
+			names: []string{"one"},
+			cause: ErrForeignExtensionRecord,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			image := buildTestNTFSImageAt(t, map[uint64][]byte{
+				hardLinkBase: hardLinkedBaseAs(t, deletedSeq, 0, buildResidentAttr(AttrTypeAttributeList, 2, hardLinkedList())),
+				hardLinkExt:  tt.ext,
+			})
+			entry, err := openTestVolume(t, image, Options{}).GetMFTEntry(hardLinkBase)
+			if err != nil {
+				t.Fatalf("GetMFTEntry(%d): %v", hardLinkBase, err)
+			}
+			if names := entryFileNames(t, entry); !slices.Equal(names, tt.names) {
+				t.Errorf("$FILE_NAMEs = %q, want %q", names, tt.names)
+			}
+
+			listErr := entry.AttributeListError()
+			if tt.cause == nil {
+				if listErr != nil {
+					t.Fatalf("AttributeListError = %v, want nil", listErr)
+				}
+				return
+			}
+			requireIncompleteAttributeList(t, listErr, hardLinkBase, tt.cause)
+		})
 	}
 }

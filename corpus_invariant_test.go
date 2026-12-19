@@ -264,6 +264,11 @@ func TestCorpusStreamsEnumerate(t *testing.T) {
 // TestCorpusReportMatchesWalk cross-checks the two ways the library enumerates a
 // volume. Report walks the MFT directly; ReadDir walks the directory indexes.
 // A live file one finds should be a file the other finds.
+//
+// Files are matched by record, not by name. Report lists a record once, under
+// one of its names, so a hard link's other names are not in it; and a name
+// matched anywhere in the report would let a file missing from it pass
+// whenever another directory holds one of the same name.
 func TestCorpusReportMatchesWalk(t *testing.T) {
 	vol := openCorpus(t)
 
@@ -272,9 +277,9 @@ func TestCorpusReportMatchesWalk(t *testing.T) {
 		t.Fatalf("Report failed: %v", err)
 	}
 
-	reported := make(map[string]bool, len(report.Files))
+	reported := make(map[uint64]bool, len(report.Files))
 	for _, file := range report.Files {
-		reported[strings.ToLower(pathBase(file.Filename))] = true
+		reported[file.EntryNumber] = true
 	}
 
 	checked, missing := 0, 0
@@ -287,7 +292,7 @@ func TestCorpusReportMatchesWalk(t *testing.T) {
 			}
 
 			checked++
-			if reported[strings.ToLower(entry.Name)] {
+			if reported[entry.EntryNum] {
 				continue
 			}
 
@@ -484,10 +489,12 @@ func TestCorpusResolvesTargetAttribute(t *testing.T) {
 			continue
 		}
 
-		// Only a handful of attribute types are ever held open.
+		// Only a handful of attribute types are ever held open. A Windows 10
+		// system volume holds $ATTRIBUTE_LIST open on files whose attributes
+		// spill into extension records.
 		switch entry.AttributeType {
 		case AttrTypeData, AttrTypeIndexAllocation, AttrTypeBitmap,
-			AttrTypeIndexRoot, AttrTypeReparsePoint, AttrTypeEA:
+			AttrTypeIndexRoot, AttrTypeReparsePoint, AttrTypeEA, AttrTypeAttributeList:
 		default:
 			t.Errorf("entry at 0x%04X names attribute type 0x%X (%s), which is not one "+
 				"NTFS holds open — the type field may be at the wrong offset",
@@ -503,7 +510,9 @@ func TestCorpusResolvesTargetAttribute(t *testing.T) {
 		if entry.Name != "" {
 			named++
 
-			// A name belongs to an index or a named stream, never to a bitmap.
+			// NTFS holds an index open as one $INDEX_ALLOCATION entry, its
+			// bitmap included, so the only $BITMAP in the table is $MFT's, which
+			// has no name. A named one means names keyed to the wrong entries.
 			if entry.AttributeType == AttrTypeBitmap {
 				t.Errorf("entry at 0x%04X carries the name %q on a $BITMAP, which does "+
 					"not have one — names may be keyed to the wrong entries",

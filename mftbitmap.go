@@ -39,6 +39,18 @@ func mftBitmapBit(bits []byte, entryNum uint64) bool {
 	return i < uint64(len(bits)) && bits[i]&(1<<(entryNum%8)) != 0
 }
 
+// recordLost reports whether record entryNum, which failed to read with err,
+// was lost rather than free: what the $MFT's $BITMAP says, when it is usable.
+// Without it, a blank record or one past the run list is presumed never
+// written, since nearly every such record on a volume is, and any other
+// failure is presumed damage.
+func (v *Volume) recordLost(entryNum uint64, err error) bool {
+	if bits, bitmapErr := v.mftBitmap(); bitmapErr == nil {
+		return mftBitmapBit(bits, entryNum)
+	}
+	return !errors.Is(err, ErrMFTEntryBlank) && !errors.Is(err, ErrMFTEntryUnaddressable)
+}
+
 // mftBitmap returns the $MFT's $BITMAP, loading it on first use. A failure is
 // kept, as $UpCase's is, except that a volume closed during the load says
 // nothing about the bitmap and is not kept.

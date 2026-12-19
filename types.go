@@ -238,6 +238,11 @@ const (
 	FileAttrNotContentIndexed = 0x2000
 	FileAttrEncrypted         = 0x4000
 
+	// FileAttrRecallOnDataAccess is how Windows marks a file whose content is
+	// not all on local storage: reading it makes a filter fetch the rest, as the
+	// cloud files filter and Azure File Sync do. Only such a filter sets it.
+	FileAttrRecallOnDataAccess = 0x00400000
+
 	// FileAttrDupFileNameIndexPresent is how NTFS marks a directory in the
 	// FileAttributes field of $FILE_NAME and $STANDARD_INFORMATION.
 	//
@@ -408,22 +413,27 @@ type ReparsePoint struct {
 
 // Common reparse point types
 const (
-	ReparsePointSymlink    = 0xA000000C // Symbolic link
-	ReparsePointMountPoint = 0xA0000003 // Mount point
-	ReparsePointHSM        = 0xC0000004 // Hierarchical Storage Management
-	ReparsePointSIS        = 0x80000007 // Single Instance Storage
-	ReparsePointDFS        = 0x8000000A // Distributed File System
-	ReparsePointDedup      = 0x80000013 // Data deduplication
-	ReparsePointNFS        = 0x80000014 // NFS share
-	ReparsePointWOF        = 0x80000017 // Windows Overlay Filter (compressed file)
-	ReparsePointWCI        = 0x80000018 // Windows Container Isolation
-	ReparsePointAppExec    = 0x8000001B // App execution alias (Store app stub)
-	ReparsePointCloud      = 0x9000001A // Cloud files placeholder (OneDrive)
-	ReparsePointLXSymlink  = 0xA000001D // WSL symbolic link
-	ReparsePointAFUnix     = 0x80000023 // WSL AF_UNIX socket
-	ReparsePointLXFIFO     = 0x80000024 // WSL FIFO
-	ReparsePointLXChr      = 0x80000025 // WSL character device
-	ReparsePointLXBlk      = 0x80000026 // WSL block device
+	ReparsePointSymlink     = 0xA000000C // Symbolic link
+	ReparsePointMountPoint  = 0xA0000003 // Mount point
+	ReparsePointHSM         = 0xC0000004 // Hierarchical Storage Management
+	ReparsePointHSM2        = 0x80000006 // Hierarchical Storage Management, second form
+	ReparsePointSIS         = 0x80000007 // Single Instance Storage
+	ReparsePointDFS         = 0x8000000A // Distributed File System
+	ReparsePointDedup       = 0x80000013 // Data deduplication
+	ReparsePointNFS         = 0x80000014 // NFS share
+	ReparsePointWOF         = 0x80000017 // Windows Overlay Filter (compressed file)
+	ReparsePointWCI         = 0x80000018 // Windows Container Isolation
+	ReparsePointWCI1        = 0x90001018 // Windows Container Isolation, second form
+	ReparsePointAppExec     = 0x8000001B // App execution alias (Store app stub)
+	ReparsePointCloud       = 0x9000001A // Cloud files placeholder (OneDrive)
+	ReparsePointProjFS      = 0x9000001C // Projected file system placeholder
+	ReparsePointStorageSync = 0x8000001E // Azure File Sync tiered file
+	ReparsePointOneDrive    = 0x80000021 // OneDrive placeholder, Windows 8.1
+	ReparsePointLXSymlink   = 0xA000001D // WSL symbolic link
+	ReparsePointAFUnix      = 0x80000023 // WSL AF_UNIX socket
+	ReparsePointLXFIFO      = 0x80000024 // WSL FIFO
+	ReparsePointLXChr       = 0x80000025 // WSL character device
+	ReparsePointLXBlk       = 0x80000026 // WSL block device
 )
 
 // UpdateSequenceArray is used to detect torn writes and ensure data integrity.

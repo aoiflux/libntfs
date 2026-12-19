@@ -469,6 +469,7 @@ func TestFileReadAtCompressedNonResident(t *testing.T) {
 		NonResident: &NonResidentAttribute{
 			CompressionUnit: 1, // log2: 1<<1 = 2 clusters per unit
 			RealSize:        3,
+			InitializedSize: 3,
 			DataRuns: []DataRun{
 				{LengthClusters: 1, StartCluster: 1, IsSparse: false},
 				{LengthClusters: 1, IsSparse: true},
@@ -612,6 +613,7 @@ func TestFileWriteAtAcrossNonResidentRuns(t *testing.T) {
 		reader:          backend,
 		writer:          backend,
 		bytesPerCluster: clusterSize,
+		clusterCount:    uint64(len(backend.data)) / uint64(clusterSize),
 	}
 
 	f := &File{
@@ -619,7 +621,8 @@ func TestFileWriteAtAcrossNonResidentRuns(t *testing.T) {
 		size:   16,
 		dataAttr: &Attribute{
 			NonResident: &NonResidentAttribute{
-				RealSize: 16,
+				RealSize:        16,
+				InitializedSize: 16,
 				DataRuns: []DataRun{
 					{LengthClusters: 1, StartCluster: 1},
 					{LengthClusters: 1, StartCluster: 3},
@@ -911,8 +914,10 @@ func TestParseBootSectorRejectsZeroIndexRecordSize(t *testing.T) {
 }
 
 func TestGetMFTEntryOffsetAcrossMultipleDataRuns(t *testing.T) {
+	const volumeClusters = 106 // ends with the $MFT's second run
 	v := &Volume{
 		bytesPerCluster: 4096,
+		clusterCount:    volumeClusters,
 		mftRecordSize:   1024,
 		mftDataRuns: []DataRun{
 			{StartCluster: 100, LengthClusters: 1},
@@ -944,6 +949,7 @@ func TestReadDataRunsAcrossMultipleRuns(t *testing.T) {
 	v := &Volume{
 		reader:          &mockReaderAt{data: disk},
 		bytesPerCluster: clusterSize,
+		clusterCount:    uint64(len(disk)) / clusterSize,
 	}
 
 	runs := []DataRun{
@@ -1337,8 +1343,10 @@ type testRecordOpts struct {
 	mftChangeTime time.Time
 	accessTime    time.Time
 	securityID    uint32   // $STANDARD_INFORMATION security ID, indexing $Secure
+	fileAttrs     uint32   // $STANDARD_INFORMATION FileAttributes; 0 means archive only
 	parentRef     uint64   // $FILE_NAME parent record number; 0 means the root
 	parentSeq     uint16   // $FILE_NAME parent sequence number
+	fileNameSize  uint64   // $FILE_NAME real and allocated size; 0, as Windows writes it for a new file
 	extraAttrs    [][]byte // Appended after $STANDARD_INFORMATION and $FILE_NAME
 }
 
@@ -1398,8 +1406,12 @@ func buildTestMFTRecord(t testing.TB, opts testRecordOpts) []byte {
 
 	buf := make([]byte, recordSize)
 
+	fileAttrs := opts.fileAttrs
+	if fileAttrs == 0 {
+		fileAttrs = FileAttrArchive
+	}
 	si := buildResidentAttr(AttrTypeStandardInfo, 0, buildStandardInfoAttrValue(
-		opts.createTime, opts.modifyTime, opts.mftChangeTime, opts.accessTime, 0x20, opts.securityID,
+		opts.createTime, opts.modifyTime, opts.mftChangeTime, opts.accessTime, fileAttrs, opts.securityID,
 	))
 	parentRef := opts.parentRef
 	if parentRef == 0 {
@@ -1407,7 +1419,7 @@ func buildTestMFTRecord(t testing.TB, opts testRecordOpts) []byte {
 	}
 
 	fn := buildResidentAttr(AttrTypeFileName, 1, buildFileNameAttrValue(
-		parentRef, opts.parentSeq, opts.name, opts.namespace, 4096, 4096, 0x20,
+		parentRef, opts.parentSeq, opts.name, opts.namespace, opts.fileNameSize, opts.fileNameSize, 0x20,
 	))
 
 	offset := firstAttrOffset
@@ -1471,6 +1483,7 @@ func newTestMFTVolume(t testing.TB, records [][]byte) *Volume {
 	return &Volume{
 		reader:          &mockReaderAt{data: disk},
 		bytesPerCluster: clusterSize,
+		clusterCount:    uint64(len(disk)) / clusterSize,
 		mftRecordSize:   recordSize,
 		mftDataRuns:     []DataRun{{StartCluster: startCluster, LengthClusters: 1}},
 		mftCache:        make(map[uint64]*MFTEntry, DefaultMFTCacheSize),
@@ -2462,13 +2475,16 @@ func BenchmarkGetMFTEntryOffsetManyRuns(b *testing.B) {
 		runCount    = 4096
 	)
 
+	const firstCluster = 100
+
 	runs := make([]DataRun, runCount)
 	for i := 0; i < runCount; i++ {
-		runs[i] = DataRun{LengthClusters: 1, StartCluster: int64(i + 100)}
+		runs[i] = DataRun{LengthClusters: 1, StartCluster: int64(i + firstCluster)}
 	}
 
 	v := &Volume{
 		bytesPerCluster: clusterSize,
+		clusterCount:    firstCluster + runCount,
 		mftRecordSize:   1024,
 		mftDataRuns:     runs,
 	}
@@ -2503,6 +2519,7 @@ func BenchmarkReadDataRunsSmallWindowManyRuns(b *testing.B) {
 	v := &Volume{
 		reader:          &mockReaderAt{data: data},
 		bytesPerCluster: clusterSize,
+		clusterCount:    uint64(len(data)) / uint64(clusterSize),
 	}
 
 	buf := make([]byte, 4096)

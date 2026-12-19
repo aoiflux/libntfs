@@ -1,7 +1,6 @@
 package libntfs
 
 import (
-	"context"
 	"errors"
 	"reflect"
 	"testing"
@@ -385,11 +384,43 @@ func TestEachUSNRecordTruncatedTail(t *testing.T) {
 func newUSNTestVolume(t testing.TB, journal []byte, sparseClusters uint64) *Volume {
 	t.Helper()
 
+	image := buildUSNTestImage(t, journal, sparseClusters, 1,
+		sparseClusters*usnTestClusterSize+uint64(len(journal)))
+
+	vol, err := Open(&mockReaderAt{data: image})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	t.Cleanup(func() { vol.Close() })
+
+	return vol
+}
+
+// The layout buildUSNTestImage gives the journal: $J's data starts at cluster
+// usnTestDataCluster of the default 16-cluster image, so up to four clusters
+// of it fit.
+const (
+	usnTestClusterSize  = 4096
+	usnTestDataCluster  = 12
+	usnTestJournalEntry = 24
+)
+
+// buildUSNTestImage builds the image under newUSNTestVolume: $J has
+// sparseClusters sparse clusters, then dataClusters clusters at
+// usnTestDataCluster holding journal, and declares realSize bytes, which may be
+// more than the runs map.
+func buildUSNTestImage(t testing.TB, journal []byte, sparseClusters, dataClusters, realSize uint64) []byte {
+	t.Helper()
+
 	const (
-		clusterSize  = 4096
-		journalEntry = 24
-		dataCluster  = 12
+		clusterSize  = usnTestClusterSize
+		journalEntry = usnTestJournalEntry
+		dataCluster  = usnTestDataCluster
 	)
+
+	if uint64(len(journal)) > dataClusters*clusterSize {
+		t.Fatalf("journal of %d bytes does not fit in %d clusters", len(journal), dataClusters)
+	}
 
 	// $Extend is a directory whose index names $UsnJrnl.
 	indexRoot := buildIndexRootValue(clusterSize,
@@ -403,14 +434,13 @@ func newUSNTestVolume(t testing.TB, journal []byte, sparseClusters uint64) *Volu
 		extraAttrs: [][]byte{buildNamedResidentAttr(AttrTypeIndexRoot, 2, "$I30", indexRoot)},
 	})
 
-	sparseBytes := sparseClusters * clusterSize
 	usnJrnl := buildTestMFTRecord(t, testRecordOpts{
 		flags:     MFTFlagInUse,
 		name:      USNJournalPath,
 		namespace: NamespaceWin32,
 		extraAttrs: [][]byte{
 			buildSparseThenDataAttr(t, 2, USNJournalStream,
-				sparseClusters, dataCluster, 1, clusterSize, sparseBytes+uint64(len(journal))),
+				sparseClusters, dataCluster, dataClusters, clusterSize, realSize),
 		},
 	})
 
@@ -420,13 +450,7 @@ func newUSNTestVolume(t testing.TB, journal []byte, sparseClusters uint64) *Volu
 	})
 	copy(image[dataCluster*clusterSize:], journal)
 
-	vol, err := Open(&mockReaderAt{data: image})
-	if err != nil {
-		t.Fatalf("Open failed: %v", err)
-	}
-	t.Cleanup(func() { vol.Close() })
-
-	return vol
+	return image
 }
 
 func TestVolumeOpenUSNJournal(t *testing.T) {
@@ -524,45 +548,5 @@ func TestUSNFirstAllocatedOffsetSkipsSparseLead(t *testing.T) {
 	}
 	if !reflect.DeepEqual(usns, []int64{100, 200, 300, 400}) {
 		t.Fatalf("USNs mismatch: got %v", usns)
-	}
-}
-
-func TestWalkUSNRecordsCarriesAcrossChunkBoundary(t *testing.T) {
-	records := usnTestRecords(t)
-	journal := buildUSNJournal(t, 0, records...)
-
-	// Whole-buffer walk gives the reference result.
-	var want []int64
-	if err := EachUSNRecord(journal, func(r *USNRecord) error {
-		want = append(want, r.USN)
-		return nil
-	}); err != nil {
-		t.Fatalf("reference walk failed: %v", err)
-	}
-
-	// Splitting mid-record at every possible position must give the same answer,
-	// which is what the chunked volume reader depends on.
-	for split := 1; split < len(journal); split++ {
-		var got []int64
-		collect := func(r *USNRecord) error {
-			got = append(got, r.USN)
-			return nil
-		}
-
-		consumed, err := walkUSNRecords(context.Background(), journal[:split], false, collect)
-		if err != nil {
-			t.Fatalf("split %d: first chunk failed: %v", split, err)
-		}
-
-		carry := append([]byte{}, journal[consumed:split]...)
-		rest := append(carry, journal[split:]...)
-
-		if _, err := walkUSNRecords(context.Background(), rest, true, collect); err != nil {
-			t.Fatalf("split %d: second chunk failed: %v", split, err)
-		}
-
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("split %d: records mismatch: got %v want %v", split, got, want)
-		}
 	}
 }

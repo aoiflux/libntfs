@@ -382,6 +382,112 @@ func TestVolumeLogAttributeTable(t *testing.T) {
 	}
 }
 
+// TestVolumeLogAttributeTableNamesStayWithTheirCheckpoint pins NTFS-W25. A
+// checkpoint dumps the open attribute table and then the names of the
+// attributes in it, and a slot freed after one checkpoint is reused by the
+// next, so a name speaks only for the attribute its own checkpoint held in that
+// slot. Merged by slot across every checkpoint in the log, a Windows 10 log
+// gave $MFT's unnamed $BITMAP the "$SII" an older checkpoint had there.
+func TestVolumeLogAttributeTableNamesStayWithTheirCheckpoint(t *testing.T) {
+	const (
+		slot      = 0x40 // the second entry of each table dump
+		laterSlot = 0x68 // the third
+	)
+	var (
+		mftData     = buildOpenAttributeEntry(true, AttrTypeData, 0, 1, 50)
+		mftBitmap   = buildOpenAttributeEntry(true, AttrTypeBitmap, 0, 1, 300)
+		rootIndex   = buildOpenAttributeEntry(true, AttrTypeIndexAllocation, 5, 5, 200)
+		secureIndex = buildOpenAttributeEntry(true, AttrTypeIndexAllocation, 9, 9, 100)
+		fileData    = buildOpenAttributeEntry(true, AttrTypeData, 30, 3, 400)
+	)
+
+	type dump struct {
+		op   uint16
+		data []byte
+	}
+	tableDump := func(entries ...[]byte) dump {
+		return dump{LogOpOpenAttributeTableDump, buildOpenAttributeTableDump(entries...)}
+	}
+	namesDump := func(offset uint32, name string) dump {
+		return dump{LogOpAttributeNamesDump, buildAttributeNamesDump(map[uint32]string{offset: name}, offset)}
+	}
+	// A table dump the circular log clipped to less than its own header.
+	clippedTableDump := dump{LogOpOpenAttributeTableDump, buildOpenAttributeTableDump(mftData, rootIndex)[:8]}
+
+	tests := []struct {
+		name       string
+		dumps      []dump
+		wantRecord uint64
+		wantType   uint32
+		wantName   string
+	}{
+		{
+			name: "a reused slot does not inherit the older checkpoint's name",
+			dumps: []dump{
+				tableDump(mftData, secureIndex), namesDump(slot, "$SII"),
+				tableDump(mftData, mftBitmap, rootIndex), namesDump(laterSlot, "$I30"),
+			},
+			wantRecord: 0, wantType: AttrTypeBitmap, wantName: "",
+		},
+		{
+			name: "an attribute its own checkpoint leaves unnamed drops an older name",
+			dumps: []dump{
+				tableDump(mftData, fileData), namesDump(slot, "Zone.Identifier"),
+				tableDump(mftData, fileData, rootIndex), namesDump(laterSlot, "$I30"),
+			},
+			wantRecord: 30, wantType: AttrTypeData, wantName: "",
+		},
+		{
+			name: "a names dump whose table dump did not parse names nothing",
+			dumps: []dump{
+				tableDump(mftData, rootIndex), namesDump(slot, "$I30"),
+				clippedTableDump, namesDump(slot, "$Q"),
+			},
+			wantRecord: 5, wantType: AttrTypeIndexAllocation, wantName: "$I30",
+		},
+		{
+			name: "a reused slot whose names dump the log lacks carries no name",
+			dumps: []dump{
+				tableDump(mftData, rootIndex), namesDump(slot, "$I30"),
+				tableDump(mftData, mftBitmap),
+			},
+			wantRecord: 0, wantType: AttrTypeBitmap, wantName: "",
+		},
+		{
+			name: "an attribute still open keeps its name when its names dump is missing",
+			dumps: []dump{
+				tableDump(mftData, rootIndex), namesDump(slot, "$I30"),
+				tableDump(mftData, rootIndex),
+			},
+			wantRecord: 5, wantType: AttrTypeIndexAllocation, wantName: "$I30",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var records []byte
+			for i, d := range tt.dumps {
+				records = append(records, buildLogRecord(uint64(0x100+i), LogRecordTypeClient,
+					buildNTFSLogData(d.op, LogOpNoop, 0, nil, d.data, nil))...)
+			}
+			vol := newLogTestVolume(t, buildLogFileImage(t, records))
+
+			table, err := vol.LogAttributeTable()
+			if err != nil {
+				t.Fatalf("LogAttributeTable failed: %v", err)
+			}
+			entry, ok := table.Lookup(slot)
+			if !ok {
+				t.Fatalf("expected slot 0x%X to resolve", slot)
+			}
+			if entry.RecordNumber != tt.wantRecord || entry.AttributeType != tt.wantType || entry.Name != tt.wantName {
+				t.Errorf("slot 0x%X = %s named %q; want record %d %s named %q",
+					slot, entry, entry.Name, tt.wantRecord, GetAttributeTypeName(tt.wantType), tt.wantName)
+			}
+		})
+	}
+}
+
 func TestVolumeLogAttributeTableClosedVolume(t *testing.T) {
 	vol := newLogTestVolume(t, buildLogFileImage(t,
 		buildLogRecord(1, LogRecordTypeClient,

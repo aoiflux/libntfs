@@ -131,7 +131,8 @@
 // own $BITMAP whether a record is in use, which tells a lost record from a free
 // one. [MFTEntry.FileNames] returns every hard link's $FILE_NAME, and
 // [MFTEntry.AttributeListError] reports an entry whose $ATTRIBUTE_LIST could not
-// be merged in full.
+// be merged in full, including an extension record that now belongs to another
+// file.
 //
 // Indexes — [File.ReadIndexRoot], [File.ReadIndexBlock], [File.IndexBitmap]
 // and [File.WalkIndex] read any index B-tree node by node: $I30 directories and
@@ -150,6 +151,15 @@
 // Both walks have [Volume.EachUSNRecordContext] and
 // [Volume.EachLogRecordContext] variants; $J routinely runs to gigabytes, so on
 // a real volume these are the operations worth being able to cancel.
+// [Volume.EachUSNRecordWithConfig] takes a [USNWalkConfig], which refuses, or
+// reports with a [SkipReason], each stretch of $J that holds no record. The log
+// walk is best effort and has no such option yet.
+//
+// Security — [Volume.SecurityDescriptorByID] and [Volume.EachSecurityDescriptor]
+// read $Secure, judging $SDS against $SII, the index of every security ID in
+// use, so a damaged descriptor is reported as a [*SecurityDescriptorError]
+// rather than as absent. [Volume.EachSecurityDescriptorWithConfig] takes a
+// [SecurityWalkConfig] with the same two options as the other walks.
 //
 // # Working without a volume
 //
@@ -226,6 +236,9 @@
 // that parse rather than stopping at the first that does not. Skipped is not
 // hidden: a directory listing that lost names returns a [PartialDirError], and
 // an MFT walk given [WalkConfig].OnSkip names every live record it passed over.
+// No walk stops early and returns nil: a read that fails, or a run list that
+// ends before its stream does, is an error even where damage is passed over,
+// and a read never comes back short in silence.
 //
 // Where a structure cannot be validated, this library prefers reporting nothing
 // to reporting something plausible. Recovering a deleted name from index slack

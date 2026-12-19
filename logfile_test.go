@@ -786,6 +786,13 @@ func TestGroupLogTransactionsEmpty(t *testing.T) {
 // backed by the supplied image.
 func newLogTestVolume(t testing.TB, logImage []byte) *Volume {
 	t.Helper()
+	return newLogTestVolumeSized(t, logImage, uint64(len(logImage)))
+}
+
+// newLogTestVolumeSized is newLogTestVolume with $LogFile declaring declared
+// bytes, which may be more than its runs map.
+func newLogTestVolumeSized(t testing.TB, logImage []byte, declared uint64) *Volume {
+	t.Helper()
 
 	const (
 		clusterSize = 4096
@@ -804,7 +811,7 @@ func newLogTestVolume(t testing.TB, logImage []byte) *Volume {
 		namespace: NamespaceWin32,
 		extraAttrs: [][]byte{
 			buildNamedNonResidentDataAttr(t, 2, "", logCluster, uint64(clusters),
-				clusterSize, uint64(len(logImage))),
+				clusterSize, declared),
 		},
 	})
 
@@ -814,6 +821,7 @@ func newLogTestVolume(t testing.TB, logImage []byte) *Volume {
 	return &Volume{
 		reader:          &mockReaderAt{data: disk},
 		bytesPerCluster: clusterSize,
+		clusterCount:    uint64(len(disk)) / clusterSize,
 		mftRecordSize:   recordSize,
 		mftDataRuns:     []DataRun{{StartCluster: mftCluster, LengthClusters: mftClusters}},
 		mftCache:        make(map[uint64]*MFTEntry, DefaultMFTCacheSize),

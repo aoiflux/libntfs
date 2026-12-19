@@ -21,17 +21,21 @@ import "fmt"
 // confirmation:
 //
 //   - The attribute type at 0x08 reads 0x80, 0xA0, and 0xB0 — $DATA,
-//     $INDEX_ALLOCATION, and $BITMAP — and never anything else.
+//     $INDEX_ALLOCATION, and $BITMAP — and, on a Windows 10 system volume,
+//     0x20 for $ATTRIBUTE_LIST; never anything else.
 //   - The file reference at 0x10 resolves to $MFT, $AttrDef, the root directory,
 //     $Bitmap, and $Extend, each with the sequence number those records
 //     actually carry, and each paired with an attribute type that file really
 //     has.
 //   - The LSN at 0x18 falls inside the range of LSNs the same log holds.
-//   - Every name in the AttributeNamesDump resolves through
-//     (offset - headerSize) / entrySize to an entry whose type is
-//     $INDEX_ALLOCATION, which is the only attribute type on those files that
-//     carries a name: "$I30" on directories, "$Q" on $Quota, "$O" on $ObjId,
-//     "$SDS", "$SII", and "$SDH" on $Secure.
+//   - Every name in an AttributeNamesDump resolves through
+//     (offset - headerSize) / entrySize to an entry of the table dump before
+//     it, whose record holds an attribute of that type and name: "$I30",
+//     "$O", "$Q", "$SII" and "$SDH" on $INDEX_ALLOCATION entries, which stand
+//     for a whole index whether or not it has left the record, and "$SDS" and
+//     "$J" on $DATA. The one $BITMAP held open is $MFT's, which has no name.
+//     On two Windows 10 volumes, every open entry of the newest checkpoint
+//     matched its record this way.
 //   - The dirty page table's LCN for a given VCN of $MFT agrees with the VCN to
 //     LCN mapping carried by unrelated records elsewhere in the same log.
 //
@@ -250,8 +254,11 @@ func (t *LogAttributeTable) Resolve(record *LogRecord) (LogOpenAttributeEntry, b
 // volume's $LogFile.
 //
 // Later dumps win over earlier ones, since the table they describe is the more
-// recent state. Names from AttributeNamesDump records are merged in, so a
-// resolved entry carries the stream name where it has one.
+// recent state. A checkpoint dumps the table and then the names of the
+// attributes in it, so each AttributeNamesDump names the entries of the table
+// dump just before it, and a resolved entry carries its stream name where it
+// has one. An entry whose checkpoint left no names dump in the log keeps the
+// name the same attribute had in an earlier checkpoint, or none.
 //
 // The log is circular, so a volume whose log has wrapped past its last dump
 // returns an empty table rather than an error: there is nothing wrong, the
@@ -262,30 +269,44 @@ func (v *Volume) LogAttributeTable() (*LogAttributeTable, error) {
 	}
 
 	table := &LogAttributeTable{byOffset: make(map[uint32]LogOpenAttributeEntry)}
-	names := make(map[uint32]string)
+
+	// A slot freed after one checkpoint is reused by the next, so a name is kept
+	// against the attribute it was dumped with, not the slot. Kept by slot, a
+	// Windows 10 log gave $MFT's unnamed $BITMAP the "$SII" an older checkpoint
+	// held there (NTFS-W25).
+	names := make(map[openAttributeKey]string)
+	var awaitingNames []LogOpenAttributeEntry
 
 	// Dumps are applied in the order the log holds them, so the newest wins.
 	err := v.EachLogRecord(func(record *LogRecord) error {
 		switch record.RedoOperation {
 		case LogOpOpenAttributeTableDump:
+			// A dump the circular log clipped is skipped whole, which also leaves
+			// the names dump after it with no table to name.
+			awaitingNames = nil
 			entries, err := ParseLogOpenAttributeTable(record.RedoData)
 			if err != nil {
-				// A dump clipped by the circular log is expected. Take what
-				// parsed and carry on.
 				return nil
 			}
 			for _, entry := range entries {
 				table.byOffset[entry.Offset] = entry
 			}
+			awaitingNames = entries
 
 		case LogOpAttributeNamesDump:
 			dumped, err := ParseLogAttributeNames(record.RedoData)
-			if err != nil && len(dumped) == 0 {
-				return nil
+			for _, entry := range awaitingNames {
+				if !entry.InUse {
+					continue
+				}
+				if name, ok := dumped[entry.Offset]; ok {
+					names[entry.key()] = name
+				} else if err == nil {
+					// Only a dump read to its end says an attribute is unnamed.
+					delete(names, entry.key())
+				}
 			}
-			for offset, name := range dumped {
-				names[offset] = name
-			}
+			awaitingNames = nil
 		}
 
 		return nil
@@ -294,14 +315,24 @@ func (v *Volume) LogAttributeTable() (*LogAttributeTable, error) {
 		return nil, err
 	}
 
-	for offset, name := range names {
-		if entry, ok := table.byOffset[offset]; ok {
-			entry.Name = name
-			table.byOffset[offset] = entry
-		}
+	for offset, entry := range table.byOffset {
+		entry.Name = names[entry.key()]
+		table.byOffset[offset] = entry
 	}
 
 	return table, nil
+}
+
+// openAttributeKey identifies the attribute a table slot held, which the slot
+// alone does not once it has been reused.
+type openAttributeKey struct {
+	offset        uint32
+	fileReference uint64
+	attributeType uint32
+}
+
+func (e LogOpenAttributeEntry) key() openAttributeKey {
+	return openAttributeKey{offset: e.Offset, fileReference: e.FileReference, attributeType: e.AttributeType}
 }
 
 // sortLogAttributeEntries orders entries by their table offset.

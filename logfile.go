@@ -786,8 +786,9 @@ func sliceLogPayload(data []byte, offset, length int) []byte {
 // records are read out of the "RCRD" pages that follow.
 //
 // Damage is skipped rather than ending the walk, so a corrupt region does not
-// hide the records after it. If fn returns a non-nil error, iteration stops and
-// that error is returned.
+// hide the records after it. The walk recovers what it can and does not promise
+// to deliver every record the log holds; [Volume.EachLogRecord] says why. If fn
+// returns a non-nil error, iteration stops and that error is returned.
 func EachLogRecord(buf []byte, fn func(*LogRecord) error) error {
 	return EachLogRecordContext(context.Background(), buf, fn)
 }
@@ -989,6 +990,9 @@ func logPageSizeOrDefault(size uint32) int {
 	return int(size)
 }
 
+// logStreamName names the log in a [StreamError].
+const logStreamName = "$LogFile"
+
 // OpenLogFile opens $LogFile, the transaction log at MFT entry 2.
 func (v *Volume) OpenLogFile() (*File, error) {
 	if v.IsClosed() {
@@ -1053,9 +1057,19 @@ func (v *Volume) LogRestartArea() (*LogRestartArea, error) {
 // EachLogRecord walks the volume's $LogFile, calling fn for every record.
 //
 // The log is read a chunk of pages at a time rather than loaded whole, and a
-// record split across a page boundary is assembled across the two. Damage is
-// skipped rather than ending the walk. If fn returns a non-nil error, iteration
-// stops and that error is returned.
+// record split across a page boundary is assembled across the two. If fn
+// returns a non-nil error, iteration stops and that error is returned.
+//
+// The walk recovers what it can; it does not promise to deliver every record
+// the log holds, and it has no StopOnReadError or OnSkip. A healthy circular
+// log holds fragments that do not parse, such as the tail of a record whose
+// start the ring has overwritten, and telling those from damage needs the log's
+// own record of where each record lies, which libntfs does not yet check
+// against a log Windows wrote. Pages and bytes that do not parse are therefore
+// passed over. A page that will not read, or a run list that ends before the
+// log does, is another matter: the walk stops there and returns a *StreamError
+// naming where, after delivering every record before it. Up to v0.3.6 it
+// stopped there and returned nil.
 //
 // $LogFile is a circular log: it holds the most recent operations and overwrites
 // the oldest, so records appear in whatever order the ring currently holds
@@ -1091,31 +1105,28 @@ func (v *Volume) EachLogRecordContext(ctx context.Context, fn func(*LogRecord) e
 		bounds = logBoundsFrom(restart)
 	}
 
-	chunk := make([]byte, pageSize*logChunkPages)
 	walker := &logPageWalker{fn: fn, bounds: bounds}
+	page := int64(pageSize)
 
-	for offset := int64(0); offset < size; {
-		if err := ctx.Err(); err != nil {
+	// A chunk that fails to read is read again a page at a time, so the records
+	// on the pages before a bad one are delivered before the walk stops at it.
+	// The walk cannot pass over a page it did not read, so the first loss ends
+	// it, reported from the start of the page it falls in: only whole pages
+	// are parsed.
+	return readStreamChunks(ctx, logFile, logStreamName, 0, size, make([]byte, pageSize*logChunkPages), page,
+		func(data []byte, _ int64) error { return walker.feedPages(data, pageSize) },
+		func(at, length int64, reason SkipReason, err error) error {
+			start := at / page * page
+			return &StreamError{Stream: logStreamName, Offset: start, Length: at + length - start, Reason: reason, Err: err}
+		})
+}
+
+// feedPages feeds each whole page of data in turn.
+func (w *logPageWalker) feedPages(data []byte, pageSize int) error {
+	for start := 0; start+pageSize <= len(data); start += pageSize {
+		if err := w.feed(data[start : start+pageSize]); err != nil {
 			return err
 		}
-
-		n, readErr := logFile.ReadAt(chunk, offset)
-		if n == 0 {
-			break
-		}
-
-		for start := 0; start+pageSize <= n; start += pageSize {
-			if err := walker.feed(chunk[start : start+pageSize]); err != nil {
-				return err
-			}
-		}
-
-		offset += int64(n)
-
-		if readErr == io.EOF {
-			break
-		}
 	}
-
 	return nil
 }

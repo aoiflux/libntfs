@@ -363,6 +363,20 @@ func TestVerifyReparseIndexRefusesUnreadableRecord(t *testing.T) {
 	}
 }
 
+// TestVerifyReparseIndexIgnoresLostStandardInformation covers where NTFS-W16
+// stops: VerifyReparseIndex reads only $REPARSE_POINTs, so a live record whose
+// $STANDARD_INFORMATION is lost, which a walk handing records to a caller
+// reports, has no bearing on whether $R is exact.
+func TestVerifyReparseIndexIgnoresLostStandardInformation(t *testing.T) {
+	parts := goodReparseParts(t)
+	parts.records[42] = testRawMFTRecord(t, 1, MFTFlagInUse, 0,
+		testFileNameAttr(1, MFTEntryRoot, "plain.txt", NamespaceWin32))
+
+	if err := openTestVolume(t, parts.image(t), Options{}).VerifyReparseIndex(); err != nil {
+		t.Fatalf("VerifyReparseIndex = %v, want nil: $R is exact", err)
+	}
+}
+
 // TestWalkIndexDepthTwo walks a three-level $I30: the root points at block 0,
 // itself a node over blocks 2 and 3, and at leaf block 1. Every sub-node comes
 // out before the entry that points at it, with its own depth and VCN.

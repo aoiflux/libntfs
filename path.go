@@ -315,7 +315,7 @@ func (v *Volume) WalkFiles(ctx context.Context, cfg WalkConfig,
 		return err
 	}
 
-	return v.walkMFT(ctx, cfg, idx.path, func(entryNum uint64, e *MFTEntry) error {
+	return v.walkMFT(ctx, cfg, mftWalkView{pathOf: idx.path, toCaller: true}, func(entryNum uint64, e *MFTEntry) error {
 		path, parentRef, parentSeq := idx.identity(entryNum)
 		return fn(path, parentRef, parentSeq, e)
 	})

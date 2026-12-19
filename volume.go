@@ -59,12 +59,13 @@ type Volume struct {
 	mftParentMap         map[uint64]map[uint16][]IndexEntry // parent MFT -> parent sequence -> child entries
 	mftParentMapMu       sync.RWMutex                       // Protects mftParentMap state
 	mftParentMapInit     bool                               // True when mftParentMap has been populated
+	mftParentLoss        error                              // Why a listing from mftParentMap may be short; nil when it is whole
 	useMFTParentFallback bool                               // Enable expensive full-MFT parent-link fallback in ReadDir
 
-	securityMap  map[uint32]*SecurityDescriptor // $Secure:$SDS descriptors keyed by security ID
-	securityMu   sync.RWMutex                   // Protects securityMap state
-	securityInit bool                           // True when securityMap has been populated
-	securityErr  error                          // Sticky error from the $SDS load
+	security     *securityTable // $Secure, read and indexed on first use
+	securityMu   sync.RWMutex   // Protects security state
+	securityInit bool           // True when $Secure has been read
+	securityErr  error          // Sticky error from reading $Secure
 
 	upcase     UpCase     // $UpCase, loaded on first use
 	upcaseMu   sync.Mutex // Protects upcase state
@@ -722,6 +723,35 @@ func (v *Volume) clusterToVolumeOffset(cluster uint64) int64 {
 	return int64(cluster * uint64(v.bytesPerCluster))
 }
 
+// bytesInVolume locates the byte offset bytes into a run starting at cluster,
+// and says how many of the length bytes from there lie inside the volume. A
+// cluster outside the volume, or an offset past the arithmetic, leaves none.
+//
+// Every read through a run list, and every location reported from one, is
+// bounded by it: the reader handed to Open may go on past the volume, and on a
+// partitioned disk what lies there is the next partition.
+func (v *Volume) bytesInVolume(cluster int64, offset, length uint64) (start, inside uint64) {
+	if cluster < 0 || uint64(cluster) >= v.clusterCount {
+		return 0, 0
+	}
+	bytesPerCluster := uint64(v.bytesPerCluster)
+	// clusterCount is the volume's size over the cluster size, so neither
+	// product below can overflow.
+	volumeEnd := v.clusterCount * bytesPerCluster
+	start, carry := bits.Add64(uint64(cluster)*bytesPerCluster, offset, 0)
+	if carry != 0 || start >= volumeEnd {
+		return 0, 0
+	}
+	return start, min(length, volumeEnd-start)
+}
+
+// runOutsideVolumeError is why some of run's bytes cannot be had: they lie
+// outside the volume.
+func (v *Volume) runOutsideVolumeError(run DataRun) error {
+	return fmt.Errorf("%w: the run at cluster %d, %d clusters long, leaves the volume's %d clusters",
+		ErrInvalidCluster, run.StartCluster, run.LengthClusters, v.clusterCount)
+}
+
 // OffsetToCluster converts an image-absolute byte offset to a cluster number.
 //
 // It expects the same space [Volume.ClusterToOffset] produces, so an offset
@@ -829,23 +859,26 @@ func alignUpInt64(v, align int64) int64 {
 	return v + (align - rem)
 }
 
-// ReadClusters reads the specified number of clusters starting at the given cluster.
+// ReadClusters reads count clusters starting at cluster. Every one must lie
+// inside the volume: a request reaching past its last cluster fails with an
+// error matching [ErrInvalidCluster] rather than reading whatever follows the
+// volume in the image.
 // This method is thread-safe.
 func (v *Volume) ReadClusters(cluster uint64, count uint32) ([]byte, error) {
 	if v.IsClosed() {
 		return nil, ErrVolumeClosed
 	}
 
-	if cluster >= v.clusterCount {
-		return nil, ErrInvalidCluster
+	if cluster >= v.clusterCount || uint64(count) > v.clusterCount-cluster {
+		return nil, fmt.Errorf("%w: %d clusters from cluster %d leave the volume's %d",
+			ErrInvalidCluster, count, cluster, v.clusterCount)
 	}
 
-	size := uint32(count) * v.bytesPerCluster
-	buf := make([]byte, size)
+	buf := make([]byte, uint64(count)*uint64(v.bytesPerCluster))
 	offset := v.clusterToVolumeOffset(cluster)
 
 	if _, err := v.reader.ReadAt(buf, offset); err != nil {
-		return nil, v.ioErrorAt("read", offset, int(size), err)
+		return nil, v.ioErrorAt("read", offset, len(buf), err)
 	}
 
 	return buf, nil
@@ -893,6 +926,12 @@ func (v *Volume) PutBuffer(buf *[]byte) {
 // used by ReadDir when recovering entries missing from the directory index.
 // When enabled, the first fallback query can be expensive on large volumes
 // because it may scan the full MFT to build parent-link caches.
+//
+// A record the scan cannot read might name any directory as its parent, so
+// once the scan has lost an in-use record, every listing that uses the
+// fallback returns a [*PartialDirError] saying so. The $MFT $BITMAP decides
+// which records are in use; without a usable one, every listing that uses the
+// fallback is reported partial, since the scan cannot tell lost from free.
 func (v *Volume) SetMFTParentFallback(enabled bool) {
 	v.mu.Lock()
 	defer v.mu.Unlock()

@@ -297,10 +297,21 @@ func runlistFieldWidth(n int64) int {
 	return width
 }
 
+const (
+	// standardInformationSize is the $STANDARD_INFORMATION NTFS 1.2 wrote: the
+	// four timestamps, the file attributes, and the version and class fields.
+	// Every one starts with these.
+	standardInformationSize = 48
+	// standardInformationSizeV3 is its size from NTFS 3.0 on, which appended
+	// the owner, security, quota and USN fields.
+	standardInformationSizeV3 = 72
+)
+
 // parseStandardInformationAttribute parses a $STANDARD_INFORMATION attribute.
 func parseStandardInformationAttribute(data []byte) (*StandardInformation, error) {
-	if len(data) < 48 {
-		return nil, ErrInvalidAttribute
+	if len(data) < standardInformationSize {
+		return nil, fmt.Errorf("%w: %d bytes, short of the %d every one holds",
+			ErrInvalidStandardInformation, len(data), standardInformationSize)
 	}
 
 	r := NewBinaryReader(data)
@@ -315,8 +326,7 @@ func parseStandardInformationAttribute(data []byte) (*StandardInformation, error
 	si.VersionNumber, _ = r.ReadUint32()
 	si.ClassID, _ = r.ReadUint32()
 
-	// Extended fields (Windows 2000+)
-	if len(data) >= 72 {
+	if len(data) >= standardInformationSizeV3 {
 		si.OwnerID, _ = r.ReadUint32()
 		si.SecurityID, _ = r.ReadUint32()
 		si.QuotaCharged, _ = r.ReadUint64()
@@ -762,6 +772,13 @@ func (a *Attribute) ReadSupport() FileReadSupport {
 //
 // This suits the small metadata attributes ($EA, $REPARSE_POINT) that are read
 // whole. Stream-sized attributes should go through File.ReadAt instead.
+//
+// Within that bound the value is read whole or not at all: a read that fails
+// part-way returns its error, and a run list that ends before the size the
+// attribute declares returns an error matching ErrStreamUnaddressable, since a
+// value cut short reads as a whole one to every caller. A $BITMAP cut short,
+// for one, would mark every block past its end free. Bytes past the valid data
+// length (InitializedSize) are zero, as Windows reads them.
 func (v *Volume) readAttributeValue(attr *Attribute, maxBytes int64) ([]byte, error) {
 	if attr == nil {
 		return nil, fmt.Errorf("%w: nil attribute", ErrAttributeNotFound)
@@ -799,11 +816,26 @@ func (v *Volume) readAttributeValue(attr *Attribute, maxBytes int64) ([]byte, er
 		return nil, nil
 	}
 
+	// Bytes past the valid data length were never written, so they read as
+	// the zeros buf starts as, and the disk there is not read.
+	valid := min(int64(min(attr.NonResident.InitializedSize, math.MaxInt64)), size)
 	buf := make([]byte, size)
-	n, err := v.ReadDataRuns(attr.NonResident.DataRuns, 0, buf)
-	if err != nil && n == 0 {
+	n, err := v.ReadDataRuns(attr.NonResident.DataRuns, 0, buf[:valid])
+	if err != nil {
 		return nil, err
 	}
+	reach := uint64(n)
+	if int64(n) == valid && valid < size {
+		reach, err = runsReach(attr.NonResident.DataRuns, v.bytesPerCluster, uint64(size))
+		if err != nil {
+			return nil, wrapAttributeError(attr.Header.Type, attributeName(attr), "read", err)
+		}
+	}
+	if reach < uint64(size) {
+		return nil, wrapAttributeError(attr.Header.Type, attributeName(attr), "read",
+			fmt.Errorf("%w: it declares %d bytes and its runs end at %d",
+				ErrStreamUnaddressable, attr.NonResident.RealSize, reach))
+	}
 
-	return buf[:n], nil
+	return buf, nil
 }

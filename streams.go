@@ -1,7 +1,10 @@
 package libntfs
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 )
 
@@ -32,20 +35,24 @@ func (e *MFTEntry) DataStreams() []*Attribute {
 	return e.FindAllAttributes(AttrTypeData)
 }
 
-// Streams lists the file's $DATA streams, unnamed first when present.
+// Streams lists the file's $DATA streams, unnamed first when present. A file
+// whose content is not to be had and whose record holds no unnamed stream, as
+// one that lost it ([ErrDataStreamLost]), is listed with one anyway,
+// unreadable, at the size its $FILE_NAME gives.
 func (f *File) Streams() []StreamInfo {
-	return f.volume.streamsFromEntry(f.entryNum, f.entry, f.volume.resolveWOF(f.entry))
+	return f.volume.streamsFromEntry(f.entryNum, f.entry, f.volume.resolveContent(f.entry))
 }
 
 // streamsFromEntry describes an entry's $DATA streams without needing a File,
 // so a report over the whole MFT can list streams without opening every record.
 //
-// wof is the entry's Windows Overlay Filter reparse point, or nil when it has
-// none. It is passed in rather than resolved here so that this and
-// [File.ReadSupport] cannot disagree about whether a stream holds content: the
-// unnamed stream of a compacted file is listed unreadable in both. A
-// compressed stream is judged by the same compressionUnitError as a read.
-func (v *Volume) streamsFromEntry(entryNum uint64, e *MFTEntry, wof *wofState) []StreamInfo {
+// content says where the entry's content lives when its unnamed stream does
+// not hold it, and is nil when it does. It is passed in rather than resolved
+// here so that this and [File.ReadSupport] cannot disagree about whether a
+// stream holds content: the unnamed stream of a compacted, deduplicated or
+// placeholder file is listed unreadable in both. A compressed stream is judged
+// by the same compressionUnitError as a read.
+func (v *Volume) streamsFromEntry(entryNum uint64, e *MFTEntry, content *contentState) []StreamInfo {
 	if e == nil {
 		return nil
 	}
@@ -60,7 +67,7 @@ func (v *Volume) streamsFromEntry(entryNum uint64, e *MFTEntry, wof *wofState) [
 			Support:  attr.ReadSupport(),
 		}
 		v.applyCompressionSupport(&info.Support, entryNum, attr)
-		applyWOFSupport(&info.Support, wofStateForStream(wof, attr))
+		applyContentSupport(&info.Support, contentForStream(content, attr))
 
 		if attr.Resident != nil {
 			info.Size = uint64(len(attr.Resident.Value))
@@ -77,6 +84,15 @@ func (v *Volume) streamsFromEntry(entryNum uint64, e *MFTEntry, wof *wofState) [
 		}
 
 		streams = append(streams, info)
+	}
+
+	if contentStreamMissing(e, content) {
+		// The stream is not on the record, but it is listed, so a caller going
+		// through the streams meets why the content is not to be had rather
+		// than a file that seems to have none.
+		missing := StreamInfo{Size: fileNameSize(e)}
+		applyContentSupport(&missing.Support, content)
+		streams = append([]StreamInfo{missing}, streams...)
 	}
 
 	return streams
@@ -106,9 +122,9 @@ func (f *File) OpenStream(name string) (*File, error) {
 			isDir:    f.isDir,
 			size:     f.size,
 			dataAttr: f.dataAttr,
-			// The unnamed stream is the content stream, so a WOF reparse point
-			// applies to this handle exactly as it does to the file.
-			wof: f.wof,
+			// The unnamed stream is the content stream, so where its content
+			// lives applies to this handle exactly as it does to the file.
+			content: f.content,
 		}, nil
 	}
 
@@ -127,9 +143,9 @@ func (f *File) OpenStream(name string) (*File, error) {
 		// directory, so it must not inherit the directory's read block.
 		isDir:    false,
 		dataAttr: attr,
-		// wof is deliberately left nil. A named stream is not what WOF
-		// redirects: WofCompressedData holds the compressed bytes, and a caller
-		// decoding them itself has to be able to read it.
+		// content is deliberately left nil. A named stream is not what a
+		// reparse point redirects: WofCompressedData holds the compressed
+		// bytes, and a caller decoding them itself has to be able to read it.
 	}
 
 	if attr.Resident != nil {
@@ -139,6 +155,87 @@ func (f *File) OpenStream(name string) (*File, error) {
 	}
 
 	return stream, nil
+}
+
+// readStreamChunks reads f from offset up to size, len(chunk) bytes at a time,
+// for a walk that has to say what it could not read. name labels the stream in
+// the errors it makes.
+//
+// Each piece read goes to deliver with its stream offset; deliver must not
+// keep data, which the next read overwrites. A chunk that fails to read is
+// read again unit bytes at a time, so a bad sector costs the walk one unit
+// rather than the whole chunk. A unit that still fails goes to lose as
+// SkipReadError, after whatever part of it did read has gone to deliver, or as
+// SkipUnaddressable when a run places it outside the volume. A run list that
+// ends before size sends the rest of the stream to lose as SkipUnaddressable,
+// with an error matching ErrStreamUnaddressable. A nil from lose carries on
+// past the stretch; an error stops the read and is returned, as are ctx's
+// error, checked before each read, and ErrVolumeClosed.
+func readStreamChunks(ctx context.Context, f *File, name string, offset, size int64, chunk []byte, unit int64,
+	deliver func(data []byte, at int64) error,
+	lose func(at, length int64, reason SkipReason, err error) error,
+) error {
+	if unit <= 0 || unit > int64(len(chunk)) {
+		unit = int64(len(chunk))
+	}
+	var retryEnd int64
+
+	for offset < size {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		step := int64(len(chunk))
+		if offset < retryEnd {
+			step = unit
+		}
+		want := min(step, size-offset)
+
+		n, err := f.ReadAt(chunk[:want], offset)
+		switch {
+		case int64(n) == want && (err == nil || errors.Is(err, io.EOF)):
+			if err := deliver(chunk[:n], offset); err != nil {
+				return err
+			}
+			offset += want
+
+		case err == nil || errors.Is(err, io.EOF) || errors.Is(err, ErrStreamUnaddressable):
+			// The runs end here, so nothing past them can be read.
+			if err := deliver(chunk[:n], offset); err != nil {
+				return err
+			}
+			end := offset + int64(n)
+			lost := fmt.Errorf("%w: %s declares %d bytes and its runs end at %d",
+				ErrStreamUnaddressable, name, size, end)
+			if err := lose(end, size-end, SkipUnaddressable, lost); err != nil {
+				return err
+			}
+			offset = size
+
+		case errors.Is(err, ErrVolumeClosed):
+			return err
+
+		case want > unit:
+			retryEnd = offset + want
+
+		default:
+			if err := deliver(chunk[:n], offset); err != nil {
+				return err
+			}
+			reason := SkipReadError
+			if errors.Is(err, ErrInvalidCluster) {
+				// The run list places these bytes outside the volume; the
+				// runs after it may still place the rest of the stream.
+				reason = SkipUnaddressable
+			}
+			if err := lose(offset+int64(n), want-int64(n), reason, err); err != nil {
+				return err
+			}
+			offset += want
+		}
+	}
+
+	return nil
 }
 
 // findStreamAttribute returns the named $DATA attribute, preferring an exact

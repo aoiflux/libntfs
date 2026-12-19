@@ -30,6 +30,12 @@ go build
    - Maintains MFT entry cache
    - Binds the read and write handles: `Open` promotes an `io.WriterAt`,
      `OpenReadOnly` wraps the reader so it cannot be asserted back to one
+   - `bytesInVolume` is the one check that a cluster range lies inside the
+     volume. `readRun` (under `ReadDataRuns`), `ReadClusters`,
+     `mftEntryVolumeOffset` and the fragment map all use it, so nothing past
+     the volume's last cluster is read or mapped as the volume's, and
+     `writeExtents` (under `WriteDataRuns`) uses it too, so nothing is written
+     there. `Volume.ReadAt` and `Volume.WriteAt` stay raw on purpose
 
 2. **MFT** (`mft.go`)
    - Parses MFT entries; every failure is an `*MFTError` naming the record and
@@ -38,14 +44,20 @@ go build
    - Handles update sequence arrays (fixups); `ApplyFixup` and `ProtectFixup`
      are the exported codec
    - Merges `$ATTRIBUTE_LIST` extension records, matching by attribute ID, and
-     keeps every part it could not merge on the entry (`AttributeListError`)
+     keeps every part it could not merge on the entry (`AttributeListError`).
+     `extensionOwnerError` merges only a record whose header names the file
+     back, with the sequence number too while the file is in use; any other is
+     another file's (`ErrForeignExtensionRecord`)
    - Implements data run resolution
    - Provides MFT entry caching
    - `volume.go` bootstraps the `$MFT` in two steps: the base record's runs
      first, then its `$ATTRIBUTE_LIST` read through them, then the coverage
      check against the declared size
    - `mftbitmap.go` loads the `$MFT`'s own `$BITMAP` on first use; it is the
-     only authority on whether a record is live
+     only authority on whether a record is live. `recordLost` is the one rule
+     for code that is not a walk (`ReadDir`'s size check and the parent-link
+     fallback): ask the bitmap, and without one presume a blank or
+     unaddressable record was never written
 
 3. **Attributes** (`attributes.go`)
    - Parses resident and non-resident attributes
@@ -53,11 +65,15 @@ go build
      exported codec
    - Supports all standard NTFS attribute types
    - Parses complex structures like $INDEX_ROOT
+   - `readAttributeValue` reads a value whole or returns an error; it never
+     hands back fewer bytes than the attribute declares
 
 4. **File** (`file.go`)
    - Provides file and directory operations
    - Implements Read/ReadAt interfaces
-   - Directory traversal and listing
+   - Directory traversal and listing; every way a listing can be short (index
+     damage, an unresolvable size, a parent-link fallback loss) is joined into
+     one `PartialDirError`
    - Path-based file access
 
 5. **Binary** (`binary.go`)
@@ -75,6 +91,16 @@ go build
      `StopOnReadError`/`OnSkip` classifies a live one into a `SkipReason` and
      refuses or reports it. A new walk should go through `walkMFT`, not loop
      over `GetMFTEntry` itself
+   - `mftWalkView` says what a walk hands on, and so what else it accounts
+     for: `pathOf` makes a lost `$FILE_NAME` damage, and `toCaller` makes a
+     live file's lost `$STANDARD_INFORMATION` a `SkipPartialRecord`. The
+     public walks set `toCaller`; the library's own (the parent-link fallback,
+     `VerifyReparseIndex`) read only the attributes they need and leave it
+     unset, so a lost timestamp cannot fail them. `fragmentsLost` is set only
+     by reports, which hand each file's fragment map on: `reportFragments` is
+     the one place that map is built, for the entry and for the check
+   - `File.ReadAt` treats runs that end before the declared size as a loss
+     (`runsEndError`, `ErrStreamUnaddressable`), never as the end of the file
 
 7. **Indexes** (`index.go`)
    - Reads any index B-tree node by node: `ReadIndexRoot`, `ReadIndexBlock`,
@@ -101,12 +127,40 @@ go build
      `Streams` share
    - WOF (CompactOS) is detected from the reparse point and blocks the unnamed
      stream only; `WofCompressedData` stays readable
+   - `resolveContent` (`content.go`) is the one verdict on where a file's
+     content is: an unnamed stream lost from the record (`dataStreamLost`),
+     WOF, dedup, HSM, SIS, container-layer and placeholder reparse points, the
+     offline and recall-on-data-access file attributes, and an unreadable
+     reparse point. `ReadAt`, `ReadAll`, `WriteAt`, `ReadSupport`, `Streams`
+     and reports all take it from there, so they cannot disagree; a refused
+     file with no unnamed stream (`contentStreamMissing`) never falls back to
+     a named one
+   - `File.ReadAt` reads below the valid data length (`readStored`) and
+     zero-fills past it (`readUnwritten`) without reading the disk;
+     `readAttributeValue` does the same for attribute values
 
 11. **Writes** (`write.go`)
    - The only file that can modify a volume
    - Every entry point passes through `checkWritable`, so read-only mode and a
      non-writable handle are refused in one place
+   - `writeExtents` places a whole write on the volume before `WriteDataRuns`
+     writes any of it, so a refused write changes nothing
    - Nothing in the read API calls into it; keep it that way
+
+12. **Stream walks** (`streams.go`, `usn.go`, `logfile.go`, `secure.go`)
+   - `readStreamChunks` is the one chunked reader for `$J`, `$LogFile` and
+     `$SDS`. A failed chunk is retried a cluster (or log page) at a time, and
+     each piece that will not read, or lies past the run list, goes to a `lose`
+     callback with a `SkipReason`. A new stream walk should use it rather than
+     loop over `ReadAt`, so that no walk ends early with nil
+   - `usnWalk` turns what `$J` loses into stretches for `USNWalkConfig`
+   - `$Secure` is read once into a `securityTable`. `$SII` is the authority on
+     which security IDs exist; a listed ID that the scan of `$SDS` did not
+     yield is read from where `$SII` places it, then from its mirror 256 KiB
+     away, and only then counted as damaged
+   - The `$LogFile` walk is best effort: it stops loudly on a failed read but
+     has no strict or skip option until a log Windows wrote can prove a model
+     of which fragments a healthy log holds
 
 ## Thread Safety
 

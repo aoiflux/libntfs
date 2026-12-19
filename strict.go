@@ -200,9 +200,10 @@ func (v *Volume) VerifyReparseIndex() error {
 
 	// A live record the walk cannot read may carry a reparse point $R ought to
 	// list, so the index cannot be called exact past it: the walk refuses such
-	// a record rather than passing over it.
+	// a record rather than passing over it. It reads $REPARSE_POINTs only, so a
+	// lost $STANDARD_INFORMATION is no reason to refuse one.
 	onDisk := make(map[uint64]uint32)
-	err = v.WalkMFT(context.Background(), WalkConfig{StopOnReadError: true}, func(entryNum uint64, e *MFTEntry) error {
+	err = v.walkMFT(context.Background(), WalkConfig{StopOnReadError: true}, mftWalkView{}, func(entryNum uint64, e *MFTEntry) error {
 		if !e.IsInUse() || e.BaseRecordRef != 0 {
 			return nil
 		}

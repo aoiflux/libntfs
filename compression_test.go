@@ -226,6 +226,7 @@ func buildCompressedStream(t testing.TB, clusterSize uint32, compressionUnit uin
 			DataRuns:        runs,
 			AllocatedSize:   uint64(clustersPerUnit * len(units) * int(clusterSize)),
 			RealSize:        uint64(len(want)),
+			InitializedSize: uint64(len(want)),
 		},
 	}
 
@@ -385,6 +386,7 @@ func TestReadCompressedDataRejectsOutOfRangeCompressionUnit(t *testing.T) {
 				CompressionUnit: tc.compressionUnit,
 				DataRuns:        []DataRun{{StartCluster: 1, LengthClusters: 1}},
 				RealSize:        4096,
+				InitializedSize: 4096,
 			}
 
 			_, err := vol.readCompressedData(nr, 0, make([]byte, 16))

@@ -2,8 +2,10 @@ package libntfs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"time"
 )
 
@@ -298,67 +300,188 @@ func readUSNName(buf []byte, record *USNRecord, lengthOffset, offsetOffset int) 
 	return nil
 }
 
+// usnStreamName names the journal in a [StreamError] from a volume walk.
+const usnStreamName = USNJournalPath + ":" + USNJournalStream
+
+// USNWalkConfig sets what a walk of the change journal does about a stretch of
+// $J that holds bytes but no record it can deliver. The zero value walks as
+// [EachUSNRecord] and [Volume.EachUSNRecord] do.
+//
+// A stretch starts at bytes that are not zero and do not parse as a record
+// (SkipCorruptRecord), a record the end of the journal cuts off
+// (SkipTruncatedRecord), a read that fails (SkipReadError), or the end of the
+// journal's run list before its size (SkipUnaddressable). It runs to the next
+// record, or to the next zero bytes, or to the end of the journal, and takes
+// the reason of its first bytes. Zero bytes are never a stretch: they are the
+// journal's sparse front and the padding NTFS leaves at the end of a page, and
+// a healthy journal holds nothing else that is not a record. A failed read is
+// retried a cluster at a time, so a stretch it starts covers only the clusters
+// that would not read.
+type USNWalkConfig struct {
+	// StopOnReadError makes the walk fail at the first stretch, returning the
+	// *StreamError OnSkip would have received, after delivering every record
+	// before it. A nil return then means every byte of the journal was either a
+	// delivered record or zero.
+	StopOnReadError bool
+
+	// OnSkip is called once for each stretch, with where it starts (from the
+	// start of the journal, or of buf), how many bytes it covers, the reason,
+	// and a *StreamError carrying those and the cause. A nil return continues
+	// the walk; an error stops it and is returned unchanged. It is called
+	// between records, in journal order, never concurrently with the walk's
+	// callback, and not at all when StopOnReadError is set.
+	OnSkip func(offset, length int64, reason SkipReason, err error) error
+}
+
+// errUSNRecordCutOff is why the bytes at the end of a journal that begin a
+// record but stop short of its length are not delivered.
+var errUSNRecordCutOff = fmt.Errorf("%w: record runs past the end of the journal: %w",
+	ErrInvalidUSNRecord, io.ErrUnexpectedEOF)
+
+// EachUSNRecordWithConfig is [EachUSNRecordContext] with a walk configuration:
+// see [USNWalkConfig]. Offsets are from the start of buf. Nothing is read, so
+// the only stretches are bytes that do not parse and a record cut off by the
+// end of buf.
+func EachUSNRecordWithConfig(ctx context.Context, buf []byte, cfg USNWalkConfig, fn func(*USNRecord) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	w := newUSNWalk(ctx, "", cfg, fn)
+	if err := w.feed(buf, 0); err != nil {
+		return err
+	}
+	return w.finish(int64(len(buf)))
+}
+
 // EachUSNRecord walks every record in a $J buffer, calling fn for each one.
 //
 // Zero-filled regions, which is how the sparse front of $J and inter-record
 // padding read, are skipped. Malformed records are skipped rather than ending
-// the walk, so damage in one region does not hide the records after it. If fn
-// returns a non-nil error, iteration stops and that error is returned.
+// the walk, so damage in one region does not hide the records after it;
+// [EachUSNRecordWithConfig] refuses or reports them instead. If fn returns a
+// non-nil error, iteration stops and that error is returned.
 func EachUSNRecord(buf []byte, fn func(*USNRecord) error) error {
-	_, err := walkUSNRecords(context.Background(), buf, true, fn)
-	return err
+	return EachUSNRecordWithConfig(context.Background(), buf, USNWalkConfig{}, fn)
 }
 
 // EachUSNRecordContext is [EachUSNRecord] with cancellation. Cancelling ctx
 // stops the walk and returns the context's error.
 func EachUSNRecordContext(ctx context.Context, buf []byte, fn func(*USNRecord) error) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	_, err := walkUSNRecords(ctx, buf, true, fn)
-	return err
+	return EachUSNRecordWithConfig(ctx, buf, USNWalkConfig{}, fn)
 }
 
-// walkUSNRecords is the shared walker. When allowTail is false it stops at the
-// first record that runs past the end of buf and reports how many bytes were
-// consumed, so a chunked reader can carry the remainder into the next chunk.
-func walkUSNRecords(ctx context.Context, buf []byte, allowTail bool, fn func(*USNRecord) error) (int, error) {
+// usnWalk walks a change journal handed to it a piece at a time, in order. A
+// record split across two pieces is carried into the next, and a stretch being
+// passed over stays open until a record, padding or the end of the journal
+// closes it, so it is reported once however many pieces it spans.
+type usnWalk struct {
+	ctx    context.Context
+	stream string
+	cfg    USNWalkConfig
+	fn     func(*USNRecord) error
+
+	// carry is the start of a record that runs past the last piece, for the
+	// next one to complete.
+	carry []byte
+	// skip is how far a record that did not parse, but whose length was
+	// believable, reaches into the next piece: the walk resumes where it ends.
+	skip int
+
+	stretch *StreamError // The stretch being passed over, or nil
+	joined  []SkipReason // Other reasons whose errors were joined into it
+
+	sinceCheck int
+}
+
+func newUSNWalk(ctx context.Context, stream string, cfg USNWalkConfig, fn func(*USNRecord) error) *usnWalk {
+	return &usnWalk{
+		ctx:    ctx,
+		stream: stream,
+		cfg:    cfg,
+		fn:     fn,
+		// Primed so the first step checks: a walk started under an already
+		// cancelled context must stop, however short the journal is.
+		sinceCheck: usnCancelCheckInterval - 1,
+	}
+}
+
+// guaranteed reports whether the walk must account for every stretch.
+func (w *usnWalk) guaranteed() bool {
+	return w.cfg.StopOnReadError || w.cfg.OnSkip != nil
+}
+
+// feed walks piece, whose first byte is at offset at in the journal, straight
+// after the last piece's last byte.
+func (w *usnWalk) feed(piece []byte, at int64) error {
+	if w.skip > 0 {
+		n := min(w.skip, len(piece))
+		piece, at, w.skip = piece[n:], at+int64(n), w.skip-n
+	}
+
+	data, base := piece, at
+	if len(w.carry) > 0 {
+		data = append(w.carry, piece...)
+		base = at - int64(len(w.carry))
+	}
+
+	end, err := w.scan(data, base, false)
+	if err != nil {
+		return err
+	}
+	if end > len(data) {
+		w.skip, end = end-len(data), len(data)
+	}
+
+	// Copied, not resliced: the caller reuses piece for its next read.
+	w.carry = append(w.carry[:0], data[end:]...)
+	return nil
+}
+
+// scan walks the records in data, whose first byte is at offset base in the
+// journal, and returns where it stopped, which may be past the end of data when
+// a record that did not parse was believed to run on. Unless final, it stops at
+// a record that runs past the end, for the next piece to complete.
+func (w *usnWalk) scan(data []byte, base int64, final bool) (int, error) {
 	offset := 0
 
-	// Primed so the first iteration checks: a walk started under an already
-	// cancelled context must stop, however short the buffer is.
-	sinceCheck := usnCancelCheckInterval - 1
-
-	for offset+4 <= len(buf) {
-		// After that, cancellation is checked every so many steps rather than
-		// every one: skipping a sparse region advances 8 bytes at a time, and a
-		// ctx.Err call per step would cost more than the scan it guards.
-		if sinceCheck++; sinceCheck >= usnCancelCheckInterval {
-			sinceCheck = 0
-			if err := ctx.Err(); err != nil {
+	for offset+4 <= len(data) {
+		// Cancellation is checked every so many steps rather than every one:
+		// stepping over padding advances 8 bytes at a time, and a ctx.Err call
+		// per step would cost more than the scan it guards.
+		if w.sinceCheck++; w.sinceCheck >= usnCancelCheckInterval {
+			w.sinceCheck = 0
+			if err := w.ctx.Err(); err != nil {
 				return offset, err
 			}
 		}
 
-		// Skip zero-filled space. Records are 8-byte aligned, so stepping by the
-		// alignment is both correct and much faster than a byte-at-a-time scan.
-		if ReadUint32LE(buf, offset) == 0 {
+		at := base + int64(offset)
+
+		// Zero bytes are padding, or the sparse front of $J. Records are 8-byte
+		// aligned, so stepping by the alignment is both correct and much faster
+		// than a byte-at-a-time scan.
+		if ReadUint32LE(data, offset) == 0 {
+			if err := w.close(at); err != nil {
+				return offset, err
+			}
 			offset += usnAlignment
 			continue
 		}
 
-		record, consumed, err := ParseUSNRecord(buf[offset:])
+		record, consumed, err := ParseUSNRecord(data[offset:])
 		if err == io.ErrUnexpectedEOF {
-			if allowTail {
-				break // Truncated final record: nothing more to read
+			if !final {
+				return offset, nil
 			}
-			return offset, nil // Carry the partial record into the next chunk
+			w.open(at, SkipTruncatedRecord, errUSNRecordCutOff)
+			return len(data), nil
 		}
 
 		if err != nil {
-			// Unusable record. Advance past it when its length was believable,
-			// otherwise resynchronise on the next alignment boundary.
+			w.open(at, SkipCorruptRecord, err)
+			// Step past the record when its length was believable; otherwise
+			// resynchronise on the next alignment boundary.
 			if consumed >= USNRecordV4HeaderSize {
 				offset += AlignUp(consumed, usnAlignment)
 			} else {
@@ -367,14 +490,100 @@ func walkUSNRecords(ctx context.Context, buf []byte, allowTail bool, fn func(*US
 			continue
 		}
 
-		if err := fn(record); err != nil {
+		if err := w.close(at); err != nil {
 			return offset, err
 		}
-
+		if err := w.fn(record); err != nil {
+			return offset, err
+		}
 		offset += AlignUp(consumed, usnAlignment)
 	}
 
+	// Too few bytes are left for a record's length field. At the end of the
+	// journal they are the start of a record cut off, unless they are padding.
+	if final && offset < len(data) && !isZero(data[offset:]) {
+		w.open(base+int64(offset), SkipTruncatedRecord, errUSNRecordCutOff)
+		offset = len(data)
+	}
+
 	return offset, nil
+}
+
+// open starts a stretch at offset for reason, or adds to the open one, which
+// keeps the reason of its first bytes. The error of a different reason is
+// joined in once, so a caller matching *IOError still finds a failed read
+// inside a stretch that began with bytes that did not parse.
+func (w *usnWalk) open(offset int64, reason SkipReason, err error) {
+	if w.stretch == nil {
+		w.stretch = &StreamError{Stream: w.stream, Offset: offset, Reason: reason, Err: err}
+		w.joined = w.joined[:0]
+		return
+	}
+	if reason == w.stretch.Reason || slices.Contains(w.joined, reason) {
+		return
+	}
+	w.stretch.Err = errors.Join(w.stretch.Err, err)
+	w.joined = append(w.joined, reason)
+}
+
+// close ends the open stretch at end, then refuses or reports it as the walk's
+// configuration says. A default walk passes over it in silence, as it always
+// has.
+func (w *usnWalk) close(end int64) error {
+	stretch := w.stretch
+	if stretch == nil {
+		return nil
+	}
+	w.stretch = nil
+	stretch.Length = end - stretch.Offset
+
+	switch {
+	case w.cfg.StopOnReadError:
+		return stretch
+	case w.cfg.OnSkip != nil:
+		return w.cfg.OnSkip(stretch.Offset, stretch.Length, stretch.Reason, stretch)
+	}
+	return nil
+}
+
+// lose records that length bytes at offset at could not be read, for reason.
+// A record carried into them from the last piece is lost with them.
+func (w *usnWalk) lose(at, length int64, reason SkipReason, err error) error {
+	start := at - int64(len(w.carry))
+	w.carry, w.skip = w.carry[:0], 0
+
+	if !w.guaranteed() {
+		// A default walk passes over records that do not parse, but it never
+		// claimed to pass over bytes it could not read. It stops here and says
+		// why, rather than ending early with nil.
+		return &StreamError{Stream: w.stream, Offset: start, Length: at + length - start, Reason: reason, Err: err}
+	}
+
+	w.open(start, reason, err)
+	return nil
+}
+
+// finish ends the walk where the journal ends, at offset end: a record still
+// carried was cut off, and an open stretch runs to the end.
+func (w *usnWalk) finish(end int64) error {
+	if len(w.carry) > 0 {
+		carry := w.carry
+		w.carry = nil
+		if _, err := w.scan(carry, end-int64(len(carry)), true); err != nil {
+			return err
+		}
+	}
+	return w.close(end)
+}
+
+// isZero reports whether every byte of b is zero.
+func isZero(b []byte) bool {
+	for _, c := range b {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // OpenUSNJournal opens the $J stream of \$Extend\$UsnJrnl, which holds the
@@ -415,10 +624,12 @@ func (v *Volume) OpenUSNJournal() (*File, error) {
 //
 // The journal is read in chunks rather than loaded whole, since $J routinely
 // runs to gigabytes, and its sparse leading region is skipped outright using the
-// stream's data runs. If fn returns a non-nil error, iteration stops and that
-// error is returned.
+// stream's data runs. Records that do not parse are passed over, as in
+// [EachUSNRecord]; a read that fails, or a run list that ends before the
+// journal does, stops the walk with a *StreamError. If fn returns a non-nil
+// error, iteration stops and that error is returned.
 func (v *Volume) EachUSNRecord(fn func(*USNRecord) error) error {
-	return v.EachUSNRecordContext(context.Background(), fn)
+	return v.EachUSNRecordWithConfig(context.Background(), USNWalkConfig{}, fn)
 }
 
 // EachUSNRecordContext is [Volume.EachUSNRecord] with cancellation.
@@ -427,6 +638,17 @@ func (v *Volume) EachUSNRecord(fn func(*USNRecord) error) error {
 // large volume. Cancelling ctx stops the walk between chunks and returns the
 // context's error; records already handed to fn stay handed over.
 func (v *Volume) EachUSNRecordContext(ctx context.Context, fn func(*USNRecord) error) error {
+	return v.EachUSNRecordWithConfig(ctx, USNWalkConfig{}, fn)
+}
+
+// EachUSNRecordWithConfig is [Volume.EachUSNRecordContext] with a walk
+// configuration: see [USNWalkConfig]. Offsets are from the start of $J.
+//
+// With the zero configuration, a read that fails or a run list that ends early
+// stops the walk with the *StreamError that says where, after every record
+// before it has been delivered. Up to v0.3.6 the walk stopped there and
+// returned nil.
+func (v *Volume) EachUSNRecordWithConfig(ctx context.Context, cfg USNWalkConfig, fn func(*USNRecord) error) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -437,51 +659,19 @@ func (v *Volume) EachUSNRecordContext(ctx context.Context, fn func(*USNRecord) e
 	}
 
 	size := journal.Size()
-	if size <= 0 {
-		return nil
-	}
-
 	offset := usnFirstAllocatedOffset(journal, v.BytesPerCluster())
-	if offset >= size {
+	if size <= 0 || offset >= size {
 		return nil
 	}
 
-	var (
-		chunk = make([]byte, usnChunkSize)
-		carry []byte
-	)
-
-	for offset < size {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		n, readErr := journal.ReadAt(chunk, offset)
-		if n == 0 {
-			break
-		}
-
-		data := chunk[:n]
-		if len(carry) > 0 {
-			data = append(carry, data...)
-		}
-
-		atEnd := readErr == io.EOF || offset+int64(n) >= size
-
-		consumed, err := walkUSNRecords(ctx, data, atEnd, fn)
-		if err != nil {
-			return err
-		}
-
-		carry = append(carry[:0], data[consumed:]...)
-		offset += int64(n)
-
-		if atEnd {
-			break
-		}
+	w := newUSNWalk(ctx, usnStreamName, cfg, fn)
+	// A bad sector costs the walk its cluster rather than a whole chunk.
+	err = readStreamChunks(ctx, journal, usnStreamName, offset, size, make([]byte, usnChunkSize),
+		int64(v.BytesPerCluster()), w.feed, w.lose)
+	if err != nil {
+		return err
 	}
-
-	return nil
+	return w.finish(size)
 }
 
 // usnFirstAllocatedOffset returns the logical offset of the first allocated byte

@@ -34,10 +34,28 @@ var (
 
 	// ErrIncompleteAttributeList indicates a record's $ATTRIBUTE_LIST could not
 	// be resolved in full: the list itself, or an extension record it names,
-	// could not be read, or an attribute it names was not found there. The
-	// record still parses, holding what could be read; see
+	// could not be read, an extension record it names belongs to another file
+	// ([ErrForeignExtensionRecord]), or an attribute it names was not found
+	// there. The record still parses, holding what could be read; see
 	// [MFTEntry.AttributeListError].
 	ErrIncompleteAttributeList = errors.New("$ATTRIBUTE_LIST could not be resolved in full")
+
+	// ErrForeignExtensionRecord indicates an extension record a file's
+	// $ATTRIBUTE_LIST names that does not name the file back as its base: its
+	// header points at another record or at none, or, while the file is in use,
+	// carries another sequence number, so it was written for an earlier file
+	// that held the same record. Its attributes are another file's, so none is
+	// merged, and the file's [MFTEntry.AttributeListError] carries this. A
+	// deleted file's extension records are often reused this way; a file in use
+	// whose record says so is damaged.
+	ErrForeignExtensionRecord = errors.New("extension record belongs to another file")
+
+	// ErrInvalidStandardInformation indicates a $STANDARD_INFORMATION that
+	// cannot be read: it is non-resident, which NTFS never writes, or too short
+	// to hold the timestamps and file attributes. A walk given
+	// WalkConfig.StopOnReadError or OnSkip also reports a live base record that
+	// has none. It wraps ErrInvalidAttribute.
+	ErrInvalidStandardInformation = fmt.Errorf("%w: unusable $STANDARD_INFORMATION", ErrInvalidAttribute)
 
 	// ErrInvalidMFTBitmap indicates the $MFT's own $BITMAP, which says which
 	// records are in use, is missing, unreadable, does not cover the records
@@ -72,7 +90,10 @@ var (
 	// ErrInvalidPath indicates the provided path is invalid.
 	ErrInvalidPath = errors.New("invalid path")
 
-	// ErrInvalidCluster indicates an invalid cluster number was encountered.
+	// ErrInvalidCluster indicates a cluster the volume does not have: a negative
+	// cluster number, or a run, a cluster range or an MFT record that reaches
+	// past the volume's last cluster. Bytes past the volume belong to whatever
+	// follows it on the disk, so they are never read as part of it.
 	ErrInvalidCluster = errors.New("invalid cluster number")
 
 	// ErrInvalidDataRun indicates a data run is malformed.
@@ -92,6 +113,22 @@ var (
 	// It wraps ErrInvalidDataRun, so a caller already matching that keeps
 	// matching.
 	ErrInvalidMFTRuns = fmt.Errorf("%w: invalid $MFT data runs", ErrInvalidDataRun)
+
+	// ErrStreamUnaddressable indicates part of a stream that its own run list
+	// does not locate: the runs end before the size the stream declares, so
+	// nothing past them can be read. It wraps ErrInvalidDataRun.
+	ErrStreamUnaddressable = fmt.Errorf("%w: stream data lies past its run list", ErrInvalidDataRun)
+
+	// ErrIncompleteFragments indicates a fragment map that does not place the
+	// whole stream on the volume. [File.Fragments] and
+	// [Volume.AttributeFragments] return it together with the fragments the run
+	// list gives, so a caller can see what the list claims; those are not the
+	// stream's layout. The error also wraps the cause: ErrStreamUnaddressable
+	// (the runs end before the declared size), ErrInvalidCluster (a run reaches
+	// past the volume) or ErrInvalidDataRun (a run's length overflows the
+	// stream's byte offsets, or the stream declares more bytes than it can
+	// hold). It wraps ErrInvalidDataRun.
+	ErrIncompleteFragments = fmt.Errorf("%w: fragments do not map the whole stream onto the volume", ErrInvalidDataRun)
 
 	// ErrCompressedData indicates compressed data libntfs cannot decode or
 	// write here: a compressed metadata attribute, a write to a compressed
@@ -125,6 +162,36 @@ var (
 	// [File.ReadSupport] reports Readable false with this as its
 	// BlockingError.
 	ErrWOFCompressed = errors.New("WOF-compressed content is not in the unnamed $DATA stream")
+
+	// ErrContentElsewhere indicates a file whose unnamed $DATA stream does not
+	// hold all of its content, because a reparse point or Windows' own file
+	// attributes put it elsewhere: a deduplicated file's content is in the
+	// volume's chunk store, an HSM or Single Instance Storage file's in another
+	// store, a container layer's placeholder's in a layer below, and a cloud,
+	// ProjFS or Azure File Sync placeholder's with its provider until it is
+	// fetched. The stream holds zeros, or some of the content and zeros, so
+	// reading it as the content would be wrong.
+	// Reading the unnamed stream returns this, and [File.ReadSupport] reports
+	// Readable false and ContentElsewhere true. A WOF-compacted file returns
+	// [ErrWOFCompressed] instead.
+	ErrContentElsewhere = errors.New("file content is not all in its unnamed $DATA stream")
+
+	// ErrDataStreamLost indicates a file whose record holds no unnamed $DATA
+	// stream although something says it has one: a $FILE_NAME gives the stream
+	// a size, or the file's $ATTRIBUTE_LIST could not be resolved in full and
+	// the stream may be in what it could not bring in, when the error also
+	// matches [ErrIncompleteAttributeList]. Every file Windows creates has an
+	// unnamed stream, even an empty one, so reading such a file as empty, or as
+	// one of its alternate streams, would be wrong.
+	//
+	// Reading or writing the file returns this, [File.ReadSupport] reports
+	// Readable false with this as its BlockingError, [File.Fragments] returns
+	// it with [ErrIncompleteFragments], and [File.Streams] lists the unnamed
+	// stream, unreadable, at the size its $FILE_NAME gives, which [File.Size]
+	// reports too. A walk keeping its guarantees reports such a live file as
+	// [SkipPartialRecord]. A file with no unnamed stream and nothing saying it
+	// had one, such as $Secure, reads as before.
+	ErrDataStreamLost = errors.New("the file's unnamed $DATA stream is missing from its record")
 
 	// ErrSparseData indicates data is sparse.
 	ErrSparseData = errors.New("sparse data encountered")
@@ -178,6 +245,13 @@ var (
 
 	// ErrSecurityDescriptorNotFound indicates no descriptor exists for a security ID.
 	ErrSecurityDescriptorNotFound = errors.New("security descriptor not found")
+
+	// ErrInvalidSecurityIndex indicates $Secure:$SII, which lists every security
+	// ID in use and where its $SDS entry lies, is missing, unreadable or
+	// inconsistent. Without it a lost descriptor cannot be told from one that
+	// never existed, so a walk given SecurityWalkConfig.StopOnReadError or
+	// OnSkip fails with it rather than guess.
+	ErrInvalidSecurityIndex = errors.New("$Secure:$SII is unusable")
 
 	// ErrInvalidUSNRecord indicates a malformed USN change journal record.
 	ErrInvalidUSNRecord = errors.New("invalid or malformed USN record")
@@ -279,6 +353,60 @@ func (e *MFTRunCoverageError) Unwrap() error {
 	return ErrInvalidMFTRuns
 }
 
+// StreamError reports a stretch of a metadata stream that a walk could not
+// deliver records from: which stream, where the stretch starts, how long it is,
+// why its first bytes were lost, and the error that said so. [USNWalkConfig]
+// describes when a change journal walk makes one. A $LogFile walk returns one
+// when a page will not read or its run list ends before the log does.
+//
+// It unwraps to Err, so errors.As finds the *IOError behind a failed read and
+// errors.Is matches ErrInvalidUSNRecord behind a record that does not parse.
+type StreamError struct {
+	Stream string     // Stream walked, such as "$UsnJrnl:$J"; empty for a caller's buffer
+	Offset int64      // Where the stretch starts, in bytes from the start of the stream
+	Length int64      // Bytes the stretch covers
+	Reason SkipReason // Why its first bytes were lost
+	Err    error      // The error that said so
+}
+
+func (e *StreamError) Error() string {
+	where := fmt.Sprintf("%d bytes at offset 0x%X", e.Length, e.Offset)
+	if e.Stream != "" {
+		where = e.Stream + ": " + where
+	}
+	return fmt.Sprintf("%s hold no record (%s): %v", where, e.Reason, e.Err)
+}
+
+func (e *StreamError) Unwrap() error {
+	return e.Err
+}
+
+// SecurityDescriptorError reports a security ID whose descriptor $Secure:$SDS
+// does not yield: $SII lists the ID, or an $SDS entry header carries it, but
+// neither copy of its entry gives a descriptor.
+//
+// Offset is where $SII, or the entry header, places the entry in $SDS, and
+// Reason says what happened to the copy there: SkipReadError or
+// SkipUnaddressable when it could not be read, SkipCorruptRecord when it was
+// read but does not hold that ID's descriptor. Err says why, joined, for an ID
+// $SII lists, with why its mirror copy failed too. errors.As finds the
+// [*StreamError] of a stretch that would not read, and errors.Is matches
+// ErrInvalidSecurityDescriptor for a copy that read but did not parse.
+type SecurityDescriptorError struct {
+	SecurityID uint32     // The security ID whose descriptor was lost
+	Offset     uint64     // Where its entry lies in $SDS
+	Reason     SkipReason // What happened to the copy at Offset
+	Err        error      // Why
+}
+
+func (e *SecurityDescriptorError) Error() string {
+	return fmt.Sprintf("security ID %d at $SDS offset 0x%X (%s): %v", e.SecurityID, e.Offset, e.Reason, e.Err)
+}
+
+func (e *SecurityDescriptorError) Unwrap() error {
+	return e.Err
+}
+
 // PartialDirError reports that a directory listing is incomplete.
 //
 // ReadDir returns it alongside the entries it did recover, so a walk over a
@@ -292,6 +420,14 @@ func (e *MFTRunCoverageError) Unwrap() error {
 //	if errors.As(err, &partial) {
 //		// entries holds partial.Recovered names; partial.Skipped were lost.
 //	}
+//
+// A listing is also partial when the index itself read whole but something
+// the listing depends on was lost, and Skipped is then 0. An entry listed with
+// size 0 whose own record, which holds the real size, could not be read keeps
+// its 0. The opt-in [Volume.SetMFTParentFallback] scan could not read an
+// in-use MFT record, which might have named this directory as its parent, or
+// could not use the $MFT $BITMAP to tell in-use records from free ones. Err
+// says which, joined with any index error.
 type PartialDirError struct {
 	EntryNum  uint64 // MFT entry of the directory
 	Recovered int    // Entries successfully parsed and returned

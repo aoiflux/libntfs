@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"testing"
@@ -290,6 +291,139 @@ func FuzzParseSecurityDescriptor(f *testing.F) {
 	})
 }
 
+// FuzzSecurityWalkAccounts damages a mirrored $SDS and the $SII entry of one ID,
+// and holds the $Secure walks to what SecurityWalkConfig promises (NTFS-W9,
+// NTFS-W10): OnSkip changes nothing about what is delivered; every ID $SII
+// lists is delivered or skipped exactly once, in ascending order with the rest;
+// StopOnReadError returns nil exactly when OnSkip would not be called, and
+// otherwise the first skip's error after delivering what came before it; the
+// default walk fails exactly when part of $SDS would not read; and
+// SecurityDescriptorByID agrees with the walk about every listed ID.
+func FuzzSecurityWalkAccounts(f *testing.F) {
+	const ownerOffsetField = SDSEntryHeaderSize + 4
+	f.Add(uint16(0), []byte{}, false, uint8(0), uint32(0))
+	f.Add(uint16(ownerOffsetField), []byte{0xFF, 0xFF}, true, uint8(0), uint32(0))
+	f.Add(uint16(16), []byte{0x40}, false, uint8(1), uint32(0))
+	f.Add(uint16(4), []byte{0x01}, true, uint8(0), uint32(0))
+	f.Add(uint16(0), []byte{}, false, uint8(3), uint32(0))
+	f.Add(uint16(0), []byte{}, false, uint8(0), uint32(0x10))
+
+	f.Fuzz(func(t *testing.T, at uint16, flip []byte, mirrorToo bool, bad uint8, misplace uint32) {
+		spec, headers := mirroredSDS()
+		damage := func(b []byte) {
+			for i, x := range flip {
+				if p := int(at) + i; p < len(b) {
+					b[p] ^= x
+				}
+			}
+		}
+		damage(spec.clusters[sdsTestPrimaryCluster])
+		if mirrorToo {
+			damage(spec.clusters[sdsTestMirrorCluster])
+		}
+		if bad&1 != 0 {
+			spec.bad = append(spec.bad, sdsTestPrimaryCluster)
+		}
+		if bad&2 != 0 {
+			spec.bad = append(spec.bad, sdsTestMirrorCluster)
+		}
+		moved := slices.Clone(headers[257])
+		WriteUint64LE(moved, 8, ReadUint64LE(moved, 8)^uint64(misplace))
+		spec.listed = [][]byte{headers[256], moved, headers[258]}
+		vol := newSDSTestVolume(t, spec)
+
+		ownerOf := func(sd *SecurityDescriptor) string {
+			if sd.Owner == nil {
+				return ""
+			}
+			return sd.Owner.String()
+		}
+
+		type event struct {
+			id      uint32
+			skipped bool
+		}
+		var events []event
+		var delivered []uint32
+		owners := make(map[uint32]string)
+		err := vol.EachSecurityDescriptorWithConfig(context.Background(), SecurityWalkConfig{
+			OnSkip: func(id uint32, reason SkipReason, err error) error {
+				var sde *SecurityDescriptorError
+				if !errors.As(err, &sde) || sde.SecurityID != id || sde.Reason != reason {
+					t.Fatalf("OnSkip(%d, %s) with %v, want the *SecurityDescriptorError naming the same", id, reason, err)
+				}
+				events = append(events, event{id, true})
+				return nil
+			},
+		}, func(id uint32, sd *SecurityDescriptor) error {
+			events = append(events, event{id, false})
+			delivered = append(delivered, id)
+			owners[id] = ownerOf(sd)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("OnSkip walk: %v", err)
+		}
+
+		plain := walkSDS(vol, SecurityWalkConfig{}, false)
+		if !slices.Equal(plain.ids, delivered) {
+			t.Fatalf("OnSkip walk delivered %v, the default walk %v", delivered, plain.ids)
+		}
+		var lost *StreamError
+		if unread := bad&3 != 0; unread != errors.As(plain.err, &lost) || !unread && plain.err != nil {
+			t.Fatalf("default walk with clusters %02b unread = %v", bad, plain.err)
+		}
+
+		var skipped []uint32
+		for i, e := range events {
+			if i > 0 && e.id <= events[i-1].id {
+				t.Fatalf("walk visited %v, not in strictly ascending ID order", events)
+			}
+			if e.skipped {
+				skipped = append(skipped, e.id)
+			}
+		}
+		for _, id := range sdsTestIDs {
+			if !slices.ContainsFunc(events, func(e event) bool { return e.id == id }) {
+				t.Fatalf("$SII lists %d, but the walk neither delivered nor skipped it: %v", id, events)
+			}
+		}
+		for _, id := range skipped {
+			if !slices.Contains(sdsTestIDs, id) {
+				t.Fatalf("OnSkip reported %d, which $SII does not list", id)
+			}
+		}
+
+		strict := walkSDS(vol, SecurityWalkConfig{StopOnReadError: true}, false)
+		if len(skipped) == 0 {
+			if strict.err != nil || !slices.Equal(strict.ids, delivered) {
+				t.Fatalf("StopOnReadError walk = %v delivering %v, want nil and %v", strict.err, strict.ids, delivered)
+			}
+		} else {
+			before := slices.DeleteFunc(slices.Clone(delivered), func(id uint32) bool { return id > skipped[0] })
+			var sde *SecurityDescriptorError
+			if !errors.As(strict.err, &sde) || sde.SecurityID != skipped[0] || !slices.Equal(strict.ids, before) {
+				t.Fatalf("StopOnReadError walk = %v delivering %v, want security ID %d refused after %v",
+					strict.err, strict.ids, skipped[0], before)
+			}
+		}
+
+		for _, id := range sdsTestIDs {
+			sd, err := vol.SecurityDescriptorByID(id)
+			if slices.Contains(skipped, id) {
+				var sde *SecurityDescriptorError
+				if !errors.As(err, &sde) || sde.SecurityID != id {
+					t.Fatalf("SecurityDescriptorByID(%d) = %v; the walk skipped it, so want its *SecurityDescriptorError", id, err)
+				}
+				continue
+			}
+			if err != nil || ownerOf(sd) != owners[id] {
+				t.Fatalf("SecurityDescriptorByID(%d) = %v, %v; the walk delivered owner %q", id, sd, err, owners[id])
+			}
+		}
+	})
+}
+
 func FuzzParseUSNRecord(f *testing.F) {
 	f.Add(make([]byte, 64))
 	f.Add([]byte{})
@@ -302,6 +436,87 @@ func FuzzParseUSNRecord(f *testing.F) {
 
 		if size <= 0 || size > len(data) {
 			t.Fatalf("record consumed %d bytes of a %d byte buffer", size, len(data))
+		}
+	})
+}
+
+// FuzzEachUSNRecordAccounts walks any journal three ways and holds the walks to
+// what USNWalkConfig promises (NTFS-W7): OnSkip changes nothing about what is
+// delivered; stretches are never empty, never overlap, come in order and lie
+// inside the buffer; and StopOnReadError returns nil exactly when OnSkip would
+// not be called, and otherwise the first stretch's error, having delivered
+// what a walk whose OnSkip stops at that stretch delivers.
+func FuzzEachUSNRecordAccounts(f *testing.F) {
+	healthy := bytes.Join(usnTestRecords(f), nil)
+	f.Add(healthy)
+	f.Add(append(bytes.Repeat([]byte{0xEE}, 24), healthy...))
+	f.Add(healthy[:len(healthy)-8])
+	f.Add([]byte{})
+
+	f.Fuzz(func(t *testing.T, journal []byte) {
+		ctx := context.Background()
+		collect := func(into *[]int64) func(*USNRecord) error {
+			return func(r *USNRecord) error {
+				*into = append(*into, r.USN)
+				return nil
+			}
+		}
+
+		var plain []int64
+		if err := EachUSNRecordWithConfig(ctx, journal, USNWalkConfig{}, collect(&plain)); err != nil {
+			t.Fatalf("default walk: %v", err)
+		}
+
+		var reported []int64
+		var stretches []StreamError
+		err := EachUSNRecordWithConfig(ctx, journal, USNWalkConfig{
+			OnSkip: func(offset, length int64, reason SkipReason, err error) error {
+				var stretch *StreamError
+				if !errors.As(err, &stretch) || stretch.Offset != offset || stretch.Length != length ||
+					stretch.Reason != reason {
+					t.Fatalf("OnSkip(%d, %d, %s) with %v, want the *StreamError naming the same", offset, length, reason, err)
+				}
+				stretches = append(stretches, *stretch)
+				return nil
+			},
+		}, collect(&reported))
+		if err != nil {
+			t.Fatalf("OnSkip walk: %v", err)
+		}
+		if !slices.Equal(plain, reported) {
+			t.Fatalf("OnSkip walk delivered %v, the default walk %v", reported, plain)
+		}
+
+		var end int64
+		for _, s := range stretches {
+			if s.Length <= 0 || s.Offset < end || s.Offset+s.Length > int64(len(journal)) {
+				t.Fatalf("stretch %d+%d after %d in a %d byte journal", s.Offset, s.Length, end, len(journal))
+			}
+			end = s.Offset + s.Length
+		}
+
+		var strict []int64
+		err = EachUSNRecordWithConfig(ctx, journal, USNWalkConfig{StopOnReadError: true}, collect(&strict))
+		if len(stretches) == 0 {
+			if err != nil || !slices.Equal(strict, plain) {
+				t.Fatalf("StopOnReadError walk = %v delivering %v, want nil and %v", err, strict, plain)
+			}
+			return
+		}
+
+		var refused *StreamError
+		if !errors.As(err, &refused) || refused.Offset != stretches[0].Offset ||
+			refused.Length != stretches[0].Length || refused.Reason != stretches[0].Reason {
+			t.Fatalf("StopOnReadError walk = %v, want the first stretch %+v", err, stretches[0])
+		}
+
+		stop := errors.New("stop")
+		var stopped []int64
+		err = EachUSNRecordWithConfig(ctx, journal, USNWalkConfig{
+			OnSkip: func(int64, int64, SkipReason, error) error { return stop },
+		}, collect(&stopped))
+		if err != stop || !slices.Equal(stopped, strict) {
+			t.Fatalf("walk stopped by OnSkip = %v delivering %v; StopOnReadError delivered %v", err, stopped, strict)
 		}
 	})
 }
@@ -778,7 +993,13 @@ func FuzzWalkMFTStrict(f *testing.F) {
 	healthy := buildWalkSkipImage(f, walkSkipRecordSet(f))
 	partialRecords := walkSkipRecordSet(f)
 	partialRecords[walkSkipTarget] = walkSkipPartialRecord(f, walkSkipTarget)
-	bases := [][]byte{healthy, buildWalkSkipImage(f, partialRecords)}
+	shortSIRecords := walkSkipRecordSet(f)
+	shortSIRecords[walkSkipTarget] = walkSkipFileWithSI(f, walkSkipTarget, shortStandardInfoAttr())
+	lostDataRecords := walkSkipRecordSet(f)
+	lostDataRecords[walkSkipTarget] = buildTestMFTRecord(f, testRecordOpts{sequenceNum: 1, flags: MFTFlagInUse,
+		name: "f40", namespace: NamespaceWin32, fileNameSize: testClusterSize})
+	bases := [][]byte{healthy, buildWalkSkipImage(f, partialRecords), buildWalkSkipImage(f, shortSIRecords),
+		buildWalkSkipImage(f, lostDataRecords)}
 
 	// base, record, offset in the record, bytes to XOR there, zero its sector,
 	// walk on a worker pool.
@@ -788,6 +1009,11 @@ func FuzzWalkMFTStrict(f *testing.F) {
 	f.Add(uint8(0), uint8(walkSkipDeleted), uint16(0), []byte{}, true, false)
 	f.Add(uint8(1), uint8(walkSkipTarget), uint16(0), []byte{}, false, true)
 	f.Add(uint8(0), uint8(walkSkipBlankFree), uint16(0), []byte{'F', 'I', 'L', 'E'}, false, false)
+	f.Add(uint8(2), uint8(walkSkipTarget), uint16(0), []byte{}, false, true)
+	f.Add(uint8(3), uint8(walkSkipTarget), uint16(0), []byte{}, false, false)
+	// A byte of a healthy file's $FILE_NAME size set, so a file with no $DATA
+	// gives its stream a size: the walk reports the stream lost (NTFS-W24).
+	f.Add(uint8(0), uint8(22), uint16(224), []byte{'0'}, false, true)
 
 	live := make(map[uint64]bool)
 	for _, n := range walkSkipLive() {
@@ -873,7 +1099,7 @@ func FuzzWalkMFTStrict(f *testing.F) {
 		}
 
 		// Every live record is delivered or reported, and a record reported
-		// partial is the only one also delivered, with its merge unfinished.
+		// partial is the only one also delivered, with part of it lost.
 		reported := make(map[uint64]SkipReason)
 		for _, e := range events {
 			reported[e.entryNum] = e.reason
@@ -882,12 +1108,11 @@ func FuzzWalkMFTStrict(f *testing.F) {
 		for i, n := range delivered {
 			seen[n] = true
 			reason, wasReported := reported[n]
-			listErr := entries[i].AttributeListError()
 			switch {
 			case wasReported && reason != SkipPartialRecord:
 				t.Fatalf("record %d was reported %q and still delivered", n, reason)
-			case live[n] && (listErr != nil) != (reason == SkipPartialRecord):
-				t.Fatalf("live record %d delivered with AttributeListError %v but reported %q", n, listErr, reason)
+			case live[n] && partOfRecordLost(entries[i]) != (reason == SkipPartialRecord):
+				t.Fatalf("live record %d delivered with part lost %v but reported %q", n, partOfRecordLost(entries[i]), reason)
 			}
 		}
 		for n := range live {
@@ -902,8 +1127,8 @@ func FuzzWalkMFTStrict(f *testing.F) {
 				t.Fatalf("StopOnReadError walk = %v delivering %v; OnSkip reported nothing, so want nil delivering %v", err, strict, plain)
 			}
 			for i, n := range strict {
-				if live[n] && strictEntries[i].AttributeListError() != nil {
-					t.Fatalf("StopOnReadError delivered live record %d with its $ATTRIBUTE_LIST unresolved", n)
+				if live[n] && partOfRecordLost(strictEntries[i]) {
+					t.Fatalf("StopOnReadError delivered live record %d with part of it lost", n)
 				}
 			}
 			return
@@ -916,6 +1141,136 @@ func FuzzWalkMFTStrict(f *testing.F) {
 			t.Fatalf("StopOnReadError walk delivered %v before failing on %d, want a prefix of %v before it", strict, skips[0], plain)
 		}
 	})
+}
+
+// partOfRecordLost reports whether a record the $MFT $BITMAP marks in use
+// parsed with part of it lost, which a walk reports as SkipPartialRecord: its
+// $ATTRIBUTE_LIST could not be resolved in full, or it is a file, in use by its
+// own header and not an extension record, without a usable
+// $STANDARD_INFORMATION, or one that is no directory and holds no unnamed
+// $DATA though a $FILE_NAME gives it a size.
+func partOfRecordLost(e *MFTEntry) bool {
+	if e.AttributeListError() != nil {
+		return true
+	}
+	if !e.IsInUse() || e.BaseRecordRef != 0 {
+		return false
+	}
+	if _, err := e.GetStandardInformation(); err != nil {
+		return true
+	}
+	unnamed := func(a *Attribute) bool { return attributeName(a) == "" }
+	if e.IsDirectory() || slices.ContainsFunc(e.DataStreams(), unnamed) {
+		return false
+	}
+	names, _ := e.FileNames() // a name that does not parse gives no size
+	return slices.ContainsFunc(names, func(fn *FileName) bool { return fn.RealSize > 0 })
+}
+
+// FuzzRunListStaysInTheVolume fuzzes a stream's run list, declared size and
+// valid data length (NTFS-W17 to W21). Whatever they say, nothing is read from
+// or written to outside the volume, a read never comes back short without an
+// error, every byte read past the valid data length is zero, a refused write
+// writes nothing, and a fragment map returned with no error places the whole
+// stream inside the volume.
+func FuzzRunListStaysInTheVolume(f *testing.F) {
+	const (
+		clusterSize = 512
+		clusters    = 16
+		volumeBytes = clusters * clusterSize
+		maxRead     = 4 * volumeBytes
+	)
+	f.Add(EncodeRunlist([]DataRun{{StartCluster: 2, LengthClusters: 4}}), uint64(4*clusterSize), uint64(4*clusterSize))
+	f.Add(EncodeRunlist([]DataRun{{IsSparse: true, LengthClusters: 2}, {StartCluster: 9, LengthClusters: 2}}), uint64(3*clusterSize+7), uint64(3*clusterSize+7))
+	f.Add(EncodeRunlist([]DataRun{{StartCluster: 2, LengthClusters: 1}}), uint64(4*clusterSize), uint64(4*clusterSize))
+	f.Add(EncodeRunlist([]DataRun{{StartCluster: clusters - 1, LengthClusters: 2}}), uint64(2*clusterSize), uint64(2*clusterSize))
+	f.Add(EncodeRunlist([]DataRun{{StartCluster: -1, LengthClusters: 1}}), uint64(clusterSize), uint64(clusterSize))
+	f.Add(EncodeRunlist([]DataRun{{IsSparse: true, LengthClusters: 1 << 62}, {StartCluster: 2, LengthClusters: 1}}), uint64(clusterSize), uint64(clusterSize))
+	f.Add(EncodeRunlist([]DataRun{{StartCluster: 2, LengthClusters: 1}}), uint64(1<<63), uint64(1<<63))
+	f.Add(EncodeRunlist([]DataRun{{StartCluster: 2, LengthClusters: 4}}), uint64(4*clusterSize), uint64(clusterSize+3))
+	f.Add(EncodeRunlist([]DataRun{{StartCluster: 2, LengthClusters: 1}}), uint64(4*clusterSize), uint64(7))
+
+	f.Fuzz(func(t *testing.T, runlist []byte, size, initialized uint64) {
+		runs, err := DecodeRunlist(runlist)
+		if err != nil {
+			return
+		}
+		// The volume, then as much again of the disk it sits on.
+		disk := &volumeBoundDisk{t: t, data: bytes.Repeat([]byte{foreignByte}, 2*volumeBytes), end: volumeBytes}
+		vol := &Volume{
+			reader:          disk,
+			writer:          disk,
+			bytesPerSector:  clusterSize,
+			bytesPerCluster: clusterSize,
+			clusterCount:    clusters,
+		}
+		attr := &Attribute{
+			Header:      AttributeHeader{Type: AttrTypeData},
+			NonResident: &NonResidentAttribute{DataRuns: runs, RealSize: size, AllocatedSize: size, InitializedSize: initialized},
+		}
+
+		frags, err := vol.AttributeFragments(attr)
+		if err == nil {
+			var next int64
+			for _, frag := range frags {
+				if frag.FileOffset != next || frag.Length <= 0 {
+					t.Fatalf("fragment %+v does not continue the map at %d", frag, next)
+				}
+				if !frag.Sparse && (frag.StartOffset < 0 || frag.EndOffset > volumeBytes) {
+					t.Fatalf("fragment %+v lies outside the %d-byte volume, with no error", frag, volumeBytes)
+				}
+				next += frag.Length
+			}
+			if uint64(next) != size {
+				t.Fatalf("fragments map %d of the stream's %d bytes, with no error", next, size)
+			}
+		}
+
+		file := &File{volume: vol, size: size, dataAttr: attr}
+		want := int(min(size, maxRead))
+		got := make([]byte, want)
+		n, err := file.ReadAt(got, 0)
+		if (err == nil || errors.Is(err, io.EOF)) && n != want {
+			t.Fatalf("ReadAt = %d of %d bytes and %v: a short read with no error", n, want, err)
+		}
+		if valid := int(min(initialized, uint64(n))); bytes.Count(got[valid:n], []byte{0}) != n-valid {
+			t.Fatalf("ReadAt read nonzero bytes past the valid data length %d", initialized)
+		}
+
+		before := disk.writes
+		written, err := vol.WriteDataRuns(runs, 0, bytes.Repeat([]byte{'W'}, want))
+		switch {
+		case err != nil && (written != 0 || disk.writes != before):
+			t.Fatalf("WriteDataRuns refused the write with %v after writing %d bytes", err, written)
+		case err == nil && written != want:
+			t.Fatalf("WriteDataRuns = %d of %d bytes, with no error", written, want)
+		}
+	})
+}
+
+// volumeBoundDisk serves and stores data, and fails the test on any read or
+// write that reaches end, where the volume stops and the rest of the disk
+// begins. It counts the writes it takes.
+type volumeBoundDisk struct {
+	t      *testing.T
+	data   []byte
+	end    int64
+	writes int
+}
+
+func (d *volumeBoundDisk) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 || off+int64(len(p)) > d.end {
+		d.t.Fatalf("read of %d bytes at %d reaches past the volume's %d", len(p), off, d.end)
+	}
+	return copy(p, d.data[off:]), nil
+}
+
+func (d *volumeBoundDisk) WriteAt(p []byte, off int64) (int, error) {
+	if off < 0 || off+int64(len(p)) > d.end {
+		d.t.Fatalf("write of %d bytes at %d reaches past the volume's %d", len(p), off, d.end)
+	}
+	d.writes++
+	return copy(d.data[off:], p), nil
 }
 
 // FuzzReadCompressedData fuzzes an LZNT1 compression unit together with the
