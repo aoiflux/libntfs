@@ -510,6 +510,14 @@ or a run list ends before its stream does.
   recovery volumes of Windows 10 20H2 and Windows Server 2016, and two Windows
   10 data volumes. The strict walk skipped none of the 93,604 and 106,265
   records on the two system volumes.
+- `TestCorpusMatchesFsagenSums` checks a volume fsagen wrote against the
+  `SHA256SUMS` it keeps beside it: every file and stream listed reads back by
+  its path with that SHA-256, every live file a strict `WalkFiles` delivers is
+  listed, and the symlinks and junctions number what fsagen made. It runs when
+  `LIBNTFS_TEST_IMAGE` names an fsagen image with its run records in
+  `<image>.fsagen`, and first checks their digests, so records from another run
+  fail rather than compare. `TestCompareFsagenSums` proves each difference it
+  reports on a volume built in memory.
 
 ## v0.3.6
 

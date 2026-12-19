@@ -1570,6 +1570,20 @@ volume, that the first and last byte of every file read back and one past the en
 reports EOF, that `Report` and the directory walk agree on what exists, that
 `$Secure` resolves, and that walking every MFT record is clean.
 
+An image [fsagen](https://github.com/aoiflux/fsagen) wrote can also be checked
+against what is on it. fsagen keeps its run records in `<image>.fsagen`, and
+when they are there, `TestCorpusMatchesFsagenSums` reads every file and stream
+their `SHA256SUMS` lists and compares the SHA-256, then checks that every live
+file a strict walk delivers is listed:
+
+```bash
+fsagen --manifest scene.yaml --image scene.img --image-fs ntfs --partition none
+LIBNTFS_TEST_IMAGE=scene.img go test -run TestCorpus ./...
+```
+
+fsagen writes NTFS as mkntfs does, so this checks libntfs against a known
+answer, not against what Windows writes.
+
 For the fixture-specific tests — named files carrying one of each shape,
 including WSL metadata — generate the small purpose-built volume instead, from an
 **elevated** PowerShell prompt:
