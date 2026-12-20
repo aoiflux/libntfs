@@ -655,7 +655,7 @@ func applyLogPageFixups(buf []byte) ([]byte, error) {
 	updateSeqSize := ReadUint16LE(page, 6)
 
 	if err := applyUpdateSequence(page, updateSeqOffset, updateSeqSize); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidLogRecord, err)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidLogRecord, err)
 	}
 
 	return page, nil
@@ -782,13 +782,21 @@ func sliceLogPayload(data []byte, offset, length int) []byte {
 // each one.
 //
 // It needs no Volume, so it works on a $LogFile extracted with KAPE or FTK
-// Imager. Restart pages are read for the log's geometry and then skipped;
-// records are read out of the "RCRD" pages that follow.
+// Imager. The restart area places the ring of record pages, and each record is
+// delivered once: the ring's in file order, then those found only in the copies
+// of recent pages the log keeps ahead of its ring, oldest first. [LogWalkConfig]
+// describes the layout followed.
 //
-// Damage is skipped rather than ending the walk, so a corrupt region does not
-// hide the records after it. The walk recovers what it can and does not promise
-// to deliver every record the log holds; [Volume.EachLogRecord] says why. If fn
-// returns a non-nil error, iteration stops and that error is returned.
+// Damage is passed over rather than ending the walk, so a corrupt region does
+// not hide the records after it; [EachLogRecordWithConfig] reports or refuses
+// it instead. If no restart area can be read, the walk falls back to reading
+// every record page for whatever parses as a record. If fn returns a non-nil
+// error, iteration stops and that error is returned.
+//
+// Up to v0.3.6 the walk always read the pages that way, which on a healthy log
+// delivered hundreds of records twice, missed the record that wraps from the
+// ring's last page to its first, and could deliver bytes that were never a
+// record.
 func EachLogRecord(buf []byte, fn func(*LogRecord) error) error {
 	return EachLogRecordContext(context.Background(), buf, fn)
 }
@@ -796,10 +804,13 @@ func EachLogRecord(buf []byte, fn func(*LogRecord) error) error {
 // EachLogRecordContext is [EachLogRecord] with cancellation. Cancelling ctx
 // stops the walk at the next page boundary and returns the context's error.
 func EachLogRecordContext(ctx context.Context, buf []byte, fn func(*LogRecord) error) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	return EachLogRecordWithConfig(ctx, buf, LogWalkConfig{}, fn)
+}
 
+// eachLogRecordByPageScan walks a log whose restart area cannot be used: with
+// nothing to say where records lie, every record page is read for whatever
+// parses as one.
+func eachLogRecordByPageScan(ctx context.Context, buf []byte, fn func(*LogRecord) error) error {
 	pageSize, bounds := logGeometryFrom(buf)
 	walker := &logPageWalker{fn: fn, bounds: bounds}
 
@@ -840,51 +851,25 @@ type logPageWalker struct {
 // and the header's own fields are too weak to reject all of it: record type and
 // data length alone let a surprising amount through. These come from the log's
 // own description of itself, so they reject what the header cannot.
+//
+// Up to v0.3.6 they also bounded an LSN's round, shifting by the wrong amount:
+// the round is an LSN's high SeqNumberBits, not what lies above its low ones.
+// The page scan only runs when the restart area is unusable, so its sequence
+// width is not trusted at all now.
 type logBounds struct {
 	// clientCount is how many clients the log serves — one, for NTFS. A record
 	// naming a client beyond that is not a record.
 	clientCount uint16
-
-	// sequenceBits is how many low bits of an LSN hold the offset within the
-	// log, leaving the high bits as a wrap count.
-	sequenceBits uint32
-
-	// maxSequence is the highest wrap count a record may carry.
-	maxSequence uint64
 }
 
 // logBoundsFrom derives the limits from a restart area.
-//
-// The sequence allowance is the restart area's own wrap count plus one, because
-// CurrentLSN is written at a checkpoint and the log runs on past it: on a real
-// volume, 8,686 of 32,594 records sat above CurrentLSN, so treating it as a hard
-// ceiling would discard a quarter of the log. The wrap count moving on by more
-// than one between checkpoints is not something a log this size does.
 func logBoundsFrom(restart *LogRestartArea) logBounds {
-	bounds := logBounds{clientCount: restart.LogClientCount}
-
-	// A sequence field wider than the LSN leaves nothing to compare.
-	if restart.SeqNumberBits == 0 || restart.SeqNumberBits >= 64 {
-		return bounds
-	}
-
-	bounds.sequenceBits = restart.SeqNumberBits
-	bounds.maxSequence = (restart.CurrentLSN >> restart.SeqNumberBits) + 1
-
-	return bounds
+	return logBounds{clientCount: restart.LogClientCount}
 }
 
 // permits reports whether a record is within what the restart area allows.
 func (b logBounds) permits(record *LogRecord) bool {
-	if b.clientCount > 0 && record.ClientIndex >= b.clientCount {
-		return false
-	}
-
-	if b.sequenceBits > 0 && (record.LSN>>b.sequenceBits) > b.maxSequence {
-		return false
-	}
-
-	return true
+	return b.clientCount == 0 || record.ClientIndex < b.clientCount
 }
 
 // feed processes one page. Anything that is not a usable record page discards
@@ -1056,20 +1041,25 @@ func (v *Volume) LogRestartArea() (*LogRestartArea, error) {
 
 // EachLogRecord walks the volume's $LogFile, calling fn for every record.
 //
-// The log is read a chunk of pages at a time rather than loaded whole, and a
-// record split across a page boundary is assembled across the two. If fn
-// returns a non-nil error, iteration stops and that error is returned.
+// The log is read a chunk of pages at a time rather than loaded whole. The
+// restart area places the ring of record pages, and each record is delivered
+// once: the ring's in file order, then those found only in the copies of recent
+// pages the log keeps ahead of its ring, oldest first. [LogWalkConfig] describes
+// the layout followed. If fn returns a non-nil error, iteration stops and that
+// error is returned.
 //
-// The walk recovers what it can; it does not promise to deliver every record
-// the log holds, and it has no StopOnReadError or OnSkip. A healthy circular
-// log holds fragments that do not parse, such as the tail of a record whose
-// start the ring has overwritten, and telling those from damage needs the log's
-// own record of where each record lies, which libntfs does not yet check
-// against a log Windows wrote. Pages and bytes that do not parse are therefore
-// passed over. A page that will not read, or a run list that ends before the
-// log does, is another matter: the walk stops there and returns a *StreamError
-// naming where, after delivering every record before it. Up to v0.3.6 it
-// stopped there and returned nil.
+// Bytes that do not hold the records the layout says they should are passed
+// over; [Volume.EachLogRecordWithConfig] reports or refuses them instead. A page
+// that will not read, or a run list that ends before the log does, is another
+// matter: the walk stops there and returns a *StreamError naming where, after
+// delivering every record of the ring before it. Up to v0.3.6 it stopped there
+// and returned nil. If no restart area can be read, the walk falls back to
+// reading every record page for whatever parses as a record.
+//
+// Up to v0.3.6 the walk always read the pages that way, which on a healthy log
+// delivered hundreds of records twice, missed the record that wraps from the
+// ring's last page to its first, and could deliver bytes that were never a
+// record.
 //
 // $LogFile is a circular log: it holds the most recent operations and overwrites
 // the oldest, so records appear in whatever order the ring currently holds
@@ -1084,16 +1074,12 @@ func (v *Volume) EachLogRecord(fn func(*LogRecord) error) error {
 // parsed. Cancelling ctx stops the walk at the next page boundary and returns
 // the context's error; records already handed to fn stay handed over.
 func (v *Volume) EachLogRecordContext(ctx context.Context, fn func(*LogRecord) error) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	return v.EachLogRecordWithConfig(ctx, LogWalkConfig{}, fn)
+}
 
-	logFile, err := v.OpenLogFile()
-	if err != nil {
-		return err
-	}
-
-	size := logFile.Size()
+// eachLogRecordByPageScan is [eachLogRecordByPageScan] for the volume's log,
+// read a chunk at a time.
+func (v *Volume) eachLogRecordByPageScan(ctx context.Context, logFile *File, size int64, fn func(*LogRecord) error) error {
 	if size <= 0 {
 		return nil
 	}

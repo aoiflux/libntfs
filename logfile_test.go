@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"slices"
 	"testing"
 )
 
@@ -39,6 +40,9 @@ type logRestartOpts struct {
 	fileSize   uint64
 	openCount  uint32
 	clientName string
+	seqBits    uint32 // 0 means 45
+	major      int16  // 0, with minor 0, means version 1.1
+	minor      int16
 }
 
 // buildLogRestartPage assembles a restart page with a single client entry.
@@ -58,9 +62,18 @@ func buildLogRestartPage(opts logRestartOpts) []byte {
 	WriteUint64LE(page, 0x08, opts.chkdskLSN)
 	WriteUint32LE(page, 0x10, testLogPageSize) // System page size
 	WriteUint32LE(page, 0x14, testLogPageSize) // Log page size
+	major, minor := opts.major, opts.minor
+	if major == 0 && minor == 0 {
+		major, minor = 1, 1
+	}
+	seqBits := opts.seqBits
+	if seqBits == 0 {
+		seqBits = 45
+	}
+
 	WriteUint16LE(page, 0x18, restartOffset)
-	WriteUint16LE(page, 0x1A, 1) // Minor version
-	WriteUint16LE(page, 0x1C, 1) // Major version
+	WriteUint16LE(page, 0x1A, uint16(minor))
+	WriteUint16LE(page, 0x1C, uint16(major))
 
 	area := page[restartOffset:]
 	const clientArrayOffset = logRestartAreaSize
@@ -68,7 +81,7 @@ func buildLogRestartPage(opts logRestartOpts) []byte {
 	WriteUint64LE(area, 0x00, opts.currentLSN)
 	WriteUint16LE(area, 0x08, 1) // Log clients
 	WriteUint16LE(area, 0x0E, 0) // Flags
-	WriteUint32LE(area, 0x10, 45)
+	WriteUint32LE(area, 0x10, seqBits)
 	WriteUint16LE(area, 0x14, logRestartAreaSize)
 	WriteUint16LE(area, 0x16, clientArrayOffset)
 	WriteUint64LE(area, 0x18, opts.fileSize)
@@ -87,32 +100,6 @@ func buildLogRestartPage(opts logRestartOpts) []byte {
 	copy(client[0x20:], nameBytes)
 
 	stampLogPageFixups(page, logRestartPageHeaderSize)
-
-	return page
-}
-
-// buildLogRecordPage assembles one "RCRD" page carrying the supplied record
-// bytes, which must fit in the page's data area.
-func buildLogRecordPage(t testing.TB, lastLSN uint64, data []byte) []byte {
-	t.Helper()
-
-	if testLogDataStart+len(data) > testLogPageSize {
-		t.Fatalf("record data of %d bytes does not fit in a page", len(data))
-	}
-
-	page := make([]byte, testLogPageSize)
-
-	WriteUint32LE(page, 0, LogRecordPageMagic)
-	WriteUint64LE(page, 0x08, lastLSN)
-	WriteUint32LE(page, 0x10, 0) // Flags
-	WriteUint16LE(page, 0x14, 1) // Page count
-	WriteUint16LE(page, 0x16, 1) // Page position
-	WriteUint16LE(page, 0x18, uint16(testLogDataStart+len(data)))
-	WriteUint64LE(page, 0x20, lastLSN)
-
-	copy(page[testLogDataStart:], data)
-
-	stampLogPageFixups(page, logRecordPageHeaderSize)
 
 	return page
 }
@@ -155,8 +142,10 @@ func buildLogRecord(lsn uint64, recordType uint32, clientData []byte) []byte {
 	record := make([]byte, total)
 
 	WriteUint64LE(record, 0x00, lsn)
-	WriteUint64LE(record, 0x08, lsn-1) // Client previous LSN
-	WriteUint64LE(record, 0x10, lsn-2) // Client undo next LSN
+	// No earlier record is named: an LSN here must be one a record was
+	// written at, which ringLog sets where it links records.
+	WriteUint64LE(record, 0x08, 0) // Client previous LSN
+	WriteUint64LE(record, 0x10, 0) // Client undo next LSN
 	WriteUint32LE(record, 0x18, uint32(len(clientData)))
 	WriteUint16LE(record, 0x1C, 3) // Client sequence
 	WriteUint16LE(record, 0x1E, 0) // Client index
@@ -169,33 +158,30 @@ func buildLogRecord(lsn uint64, recordType uint32, clientData []byte) []byte {
 	return record
 }
 
-// buildLogFileImage assembles a whole $LogFile: two restart pages followed by
-// record pages carrying the supplied record stream, chopped across pages exactly
-// as NTFS does.
-func buildLogFileImage(t testing.TB, records []byte) []byte {
+// buildLogFileImage lays out one session of client records carrying clientData,
+// in order, each linked to the one before, as the log file service writes them
+// (see ringLog), with the page being written copied ahead of the ring as
+// Windows does. It returns the whole $LogFile and the records' LSNs.
+func buildLogFileImage(t testing.TB, clientData ...[]byte) ([]byte, []uint64) {
 	t.Helper()
 
-	restart := buildLogRestartPage(logRestartOpts{
-		currentLSN: 0x5000,
-		fileSize:   1 << 20,
-		openCount:  3,
-		clientName: "NTFS",
-	})
-
-	image := make([]byte, 0, 2*testLogPageSize+len(records)+testLogPageSize)
-	image = append(image, restart...)
-	image = append(image, restart...)
-
-	perPage := testLogPageSize - testLogDataStart
-	lsn := uint64(0x1000)
-
-	for offset := 0; offset < len(records); offset += perPage {
-		end := min(offset+perPage, len(records))
-		image = append(image, buildLogRecordPage(t, lsn, records[offset:end])...)
-		lsn++
+	// A page loses less than a record header to the room it leaves unused, and
+	// two spare pages leave the ring unwrapped and part unwritten.
+	total := 0
+	for _, data := range clientData {
+		total += AlignUp(LogRecordHeaderSize+len(data), logAlignment)
 	}
+	b := newRingLog(t, total/(ringTestPageData-LogRecordHeaderSize)+2)
 
-	return image
+	b.session(1)
+	lsns := make([]uint64, len(clientData))
+	for i, data := range clientData {
+		lsns[i] = b.add(data)
+	}
+	b.copyByOffsetTo(logRestartPages, b.page)
+	b.copyByOffsetTo(logRestartPages+1, b.page)
+
+	return b.image(), lsns
 }
 
 func TestParseLogRestartPage(t *testing.T) {
@@ -398,12 +384,9 @@ func TestParseLogRecordReportsTruncation(t *testing.T) {
 }
 
 func TestEachLogRecordWalksPages(t *testing.T) {
-	first := buildLogRecord(0x100, LogRecordTypeClient,
-		buildNTFSLogData(LogOpCreateAttribute, LogOpDeleteAttribute, 1, nil, []byte("a"), nil))
-	second := buildLogRecord(0x200, LogRecordTypeClient,
+	image, lsns := buildLogFileImage(t,
+		buildNTFSLogData(LogOpCreateAttribute, LogOpDeleteAttribute, 1, nil, []byte("a"), nil),
 		buildNTFSLogData(LogOpAddIndexEntryRoot, LogOpDeleteIndexEntryRoot, 2, nil, []byte("b"), nil))
-
-	image := buildLogFileImage(t, append(append([]byte{}, first...), second...))
 
 	var seen []*LogRecord
 	if err := EachLogRecord(image, func(r *LogRecord) error {
@@ -416,8 +399,8 @@ func TestEachLogRecordWalksPages(t *testing.T) {
 	if len(seen) != 2 {
 		t.Fatalf("expected 2 records, got %d", len(seen))
 	}
-	if seen[0].LSN != 0x100 || seen[1].LSN != 0x200 {
-		t.Errorf("unexpected LSNs: 0x%X, 0x%X", seen[0].LSN, seen[1].LSN)
+	if seen[0].LSN != lsns[0] || seen[1].LSN != lsns[1] {
+		t.Errorf("LSNs 0x%X, 0x%X; want 0x%X, 0x%X", seen[0].LSN, seen[1].LSN, lsns[0], lsns[1])
 	}
 	if seen[0].RedoOperationName() != "CreateAttribute" {
 		t.Errorf("unexpected redo operation %q", seen[0].RedoOperationName())
@@ -439,14 +422,12 @@ func TestEachLogRecordSpansPageBoundary(t *testing.T) {
 	// area, forcing a split.
 	redo := bytes.Repeat([]byte{0xAB}, perPage)
 	clientData := buildNTFSLogData(LogOpUpdateNonResidentValue, LogOpNoop, 0x77, nil, redo, nil)
-	raw := buildLogRecord(0x777, LogRecordTypeClient, clientData)
 
-	if len(raw) <= perPage {
-		t.Fatalf("fixture does not span a page: record is %d bytes, page holds %d",
-			len(raw), perPage)
+	if size := LogRecordHeaderSize + len(clientData); size <= perPage {
+		t.Fatalf("fixture does not span a page: record is %d bytes, page holds %d", size, perPage)
 	}
 
-	image := buildLogFileImage(t, raw)
+	image, lsns := buildLogFileImage(t, clientData)
 
 	var seen []*LogRecord
 	if err := EachLogRecord(image, func(r *LogRecord) error {
@@ -459,8 +440,8 @@ func TestEachLogRecordSpansPageBoundary(t *testing.T) {
 	if len(seen) != 1 {
 		t.Fatalf("expected the spanning record reassembled into 1 record, got %d", len(seen))
 	}
-	if seen[0].LSN != 0x777 {
-		t.Errorf("expected LSN 0x777, got 0x%X", seen[0].LSN)
+	if seen[0].LSN != lsns[0] {
+		t.Errorf("expected LSN 0x%X, got 0x%X", lsns[0], seen[0].LSN)
 	}
 	if !bytes.Equal(seen[0].RedoData, redo) {
 		t.Errorf("expected %d bytes of redo data reassembled, got %d",
@@ -471,39 +452,35 @@ func TestEachLogRecordSpansPageBoundary(t *testing.T) {
 // TestEachLogRecordSkipsDamagedPage covers a corrupt page between two good ones,
 // which must not hide the records that follow it.
 func TestEachLogRecordSkipsDamagedPage(t *testing.T) {
-	record := buildLogRecord(0x300, LogRecordTypeClient,
-		buildNTFSLogData(LogOpCommitTransaction, LogOpNoop, 0, nil, nil, nil))
+	commit := buildNTFSLogData(LogOpCommitTransaction, LogOpNoop, 0, nil, nil, nil)
 
-	restart := buildLogRestartPage(logRestartOpts{clientName: "NTFS"})
-	damaged := buildLogRecordPage(t, 1, record)
-	WriteUint32LE(damaged, 0, 0xFFFFFFFF) // Uninitialised page
+	b := newRingLog(t, 4)
+	b.session(1)
+	var lsns []uint64
+	for range 3 {
+		lsns = append(lsns, b.add(commit))
+		b.flush()
+	}
+	b.pages[ringTestFirstPage+1] = bytes.Repeat([]byte{0xFF, 0x00}, testLogPageSize/2) // Neither a record page nor unwritten
 
-	var image []byte
-	image = append(image, restart...)
-	image = append(image, restart...)
-	image = append(image, damaged...)
-	image = append(image, buildLogRecordPage(t, 2, record)...)
-
-	count := 0
-	if err := EachLogRecord(image, func(*LogRecord) error {
-		count++
+	var got []uint64
+	if err := EachLogRecord(b.image(), func(r *LogRecord) error {
+		got = append(got, r.LSN)
 		return nil
 	}); err != nil {
 		t.Fatalf("EachLogRecord failed: %v", err)
 	}
 
-	if count != 1 {
-		t.Fatalf("expected the readable page's record found, got %d records", count)
+	if want := []uint64{lsns[0], lsns[2]}; !slices.Equal(got, want) {
+		t.Fatalf("delivered %x; want the records either side of the damaged page, %x", got, want)
 	}
 }
 
 // TestEachLogRecordStopsOnCallbackError covers a caller that has found what it
 // wants and does not want the rest walked.
 func TestEachLogRecordStopsOnCallbackError(t *testing.T) {
-	record := buildLogRecord(0x400, LogRecordTypeClient,
-		buildNTFSLogData(LogOpNoop, LogOpNoop, 0, nil, nil, nil))
-
-	image := buildLogFileImage(t, append(append([]byte{}, record...), record...))
+	noop := buildNTFSLogData(LogOpNoop, LogOpNoop, 0, nil, nil, nil)
+	image, _ := buildLogFileImage(t, noop, noop)
 
 	stop := errors.New("stop")
 	seen := 0
@@ -829,17 +806,16 @@ func newLogTestVolumeSized(t testing.TB, logImage []byte, declared uint64) *Volu
 }
 
 func TestVolumeLogRestartArea(t *testing.T) {
-	record := buildLogRecord(0x500, LogRecordTypeClient,
-		buildNTFSLogData(LogOpNoop, LogOpNoop, 0, nil, nil, nil))
-	vol := newLogTestVolume(t, buildLogFileImage(t, record))
+	image, lsns := buildLogFileImage(t, buildNTFSLogData(LogOpNoop, LogOpNoop, 0, nil, nil, nil))
+	vol := newLogTestVolume(t, image)
 
 	restart, err := vol.LogRestartArea()
 	if err != nil {
 		t.Fatalf("LogRestartArea failed: %v", err)
 	}
 
-	if restart.CurrentLSN != 0x5000 {
-		t.Errorf("expected CurrentLSN 0x5000, got 0x%X", restart.CurrentLSN)
+	if restart.CurrentLSN != lsns[0] {
+		t.Errorf("expected CurrentLSN 0x%X, got 0x%X", lsns[0], restart.CurrentLSN)
 	}
 	if len(restart.Clients) != 1 || restart.Clients[0].Name != "NTFS" {
 		t.Errorf("expected the NTFS client, got %+v", restart.Clients)
@@ -849,10 +825,7 @@ func TestVolumeLogRestartArea(t *testing.T) {
 // TestVolumeLogRestartAreaFallsBackToSecondCopy covers why NTFS writes two: the
 // second must be used when the first cannot be read.
 func TestVolumeLogRestartAreaFallsBackToSecondCopy(t *testing.T) {
-	record := buildLogRecord(0x500, LogRecordTypeClient,
-		buildNTFSLogData(LogOpNoop, LogOpNoop, 0, nil, nil, nil))
-
-	image := buildLogFileImage(t, record)
+	image, lsns := buildLogFileImage(t, buildNTFSLogData(LogOpNoop, LogOpNoop, 0, nil, nil, nil))
 	WriteUint32LE(image, 0, 0xFFFFFFFF) // Tear the first copy
 
 	vol := newLogTestVolume(t, image)
@@ -861,19 +834,16 @@ func TestVolumeLogRestartAreaFallsBackToSecondCopy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected the second restart copy used, got %v", err)
 	}
-	if restart.CurrentLSN != 0x5000 {
-		t.Errorf("expected CurrentLSN 0x5000, got 0x%X", restart.CurrentLSN)
+	if restart.CurrentLSN != lsns[0] {
+		t.Errorf("expected CurrentLSN 0x%X, got 0x%X", lsns[0], restart.CurrentLSN)
 	}
 }
 
 func TestVolumeEachLogRecord(t *testing.T) {
-	first := buildLogRecord(0x600, LogRecordTypeClient,
-		buildNTFSLogData(LogOpInitializeFileRecordSegment, LogOpNoop, 5, nil, []byte("x"), nil))
-	second := buildLogRecord(0x601, LogRecordTypeClient,
+	image, lsns := buildLogFileImage(t,
+		buildNTFSLogData(LogOpInitializeFileRecordSegment, LogOpNoop, 5, nil, []byte("x"), nil),
 		buildNTFSLogData(LogOpForgetTransaction, LogOpCompensationLogRecord, 6, nil, nil, nil))
-
-	vol := newLogTestVolume(t, buildLogFileImage(t,
-		append(append([]byte{}, first...), second...)))
+	vol := newLogTestVolume(t, image)
 
 	var seen []uint64
 	if err := vol.EachLogRecord(func(r *LogRecord) error {
@@ -883,15 +853,14 @@ func TestVolumeEachLogRecord(t *testing.T) {
 		t.Fatalf("EachLogRecord failed: %v", err)
 	}
 
-	if len(seen) != 2 || seen[0] != 0x600 || seen[1] != 0x601 {
-		t.Fatalf("unexpected LSNs: %v", seen)
+	if !slices.Equal(seen, lsns) {
+		t.Fatalf("LSNs %x; want %x", seen, lsns)
 	}
 }
 
 func TestVolumeEachLogRecordClosedVolume(t *testing.T) {
-	record := buildLogRecord(1, LogRecordTypeClient,
-		buildNTFSLogData(LogOpNoop, LogOpNoop, 0, nil, nil, nil))
-	vol := newLogTestVolume(t, buildLogFileImage(t, record))
+	image, _ := buildLogFileImage(t, buildNTFSLogData(LogOpNoop, LogOpNoop, 0, nil, nil, nil))
+	vol := newLogTestVolume(t, image)
 
 	if err := vol.Close(); err != nil {
 		t.Fatalf("Close failed: %v", err)

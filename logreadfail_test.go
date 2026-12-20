@@ -1,7 +1,6 @@
 package libntfs
 
 import (
-	"bytes"
 	"reflect"
 	"testing"
 )
@@ -9,26 +8,25 @@ import (
 // A $LogFile walk that could not read a page, or whose run list ended before
 // the log did, used to stop there and return nil (NTFS-W8): the records after
 // it were gone and nothing said so. It now returns a *StreamError naming where,
-// after delivering every record before it. What it does about damage inside
-// pages is unchanged, since a circular log holds fragments a healthy volume
-// leaves that cannot yet be told from damage.
+// after delivering every record before it. Damage inside pages the default walk
+// still passes over; a walk given LogWalkConfig reports it (NTFS-W27).
 
 // logTestCluster is where newLogTestVolumeSized places $LogFile.
 const logTestCluster = 8
 
-// threeRecordLog builds a $LogFile: two restart pages, then three record pages
-// each holding one record, LSNs 0x100, 0x200 and 0x300.
-func threeRecordLog(t *testing.T) []byte {
+// threeRecordLog builds a $LogFile whose ring's first three pages each hold one
+// record, returning it and the records' LSNs.
+func threeRecordLog(t *testing.T) ([]byte, []uint64) {
 	t.Helper()
 
-	restart := buildLogRestartPage(logRestartOpts{currentLSN: 0x5000, fileSize: 1 << 20, clientName: "NTFS"})
-	pages := [][]byte{restart, restart}
-	for _, lsn := range []uint64{0x100, 0x200, 0x300} {
-		record := buildLogRecord(lsn, LogRecordTypeClient,
-			buildNTFSLogData(LogOpNoop, LogOpNoop, 0, nil, nil, nil))
-		pages = append(pages, buildLogRecordPage(t, lsn, record))
+	b := newRingLog(t, 5)
+	b.session(1)
+	var lsns []uint64
+	for range 3 {
+		lsns = append(lsns, b.add(buildNTFSLogData(LogOpNoop, LogOpNoop, 0, nil, nil, nil)))
+		b.flush()
 	}
-	return bytes.Join(pages, nil)
+	return b.image(), lsns
 }
 
 // collectLSNs walks vol's $LogFile, returning the LSNs it delivered.
@@ -42,51 +40,55 @@ func collectLSNs(vol *Volume) ([]uint64, error) {
 }
 
 func TestVolumeEachLogRecordFailsOnUnreadablePage(t *testing.T) {
-	vol := newLogTestVolume(t, threeRecordLog(t))
+	image, lsns := threeRecordLog(t)
+	vol := newLogTestVolume(t, image)
 
-	// The second record page, the log's fourth, will not read.
+	// The ring's second page will not read.
 	disk := vol.reader.(*mockReaderAt).data
-	badPage := int64(logTestCluster*4096 + 3*testLogPageSize)
+	page := int64((ringTestFirstPage + 1) * testLogPageSize)
+	badPage := logTestCluster*4096 + page
 	vol.reader = &faultyReaderAt{data: disk, bad: [][2]int64{{badPage, badPage + testLogPageSize}}}
 
-	lsns, err := collectLSNs(vol)
+	got, err := collectLSNs(vol)
 	if err == nil {
-		t.Fatalf("EachLogRecord = nil after delivering %v; want an error for the page that would not read", lsns)
+		t.Fatalf("EachLogRecord = nil after delivering %v; want an error for the page that would not read", got)
 	}
 
-	want := usnStretch{3 * testLogPageSize, testLogPageSize, SkipReadError}
+	want := usnStretch{page, testLogPageSize, SkipReadError}
 	checkStreamError(t, err, logStreamName, want, errUnreadableSector)
-	if !reflect.DeepEqual(lsns, []uint64{0x100}) {
-		t.Errorf("delivered %v before the failure, want the readable page's [0x100]", lsns)
+	if !reflect.DeepEqual(got, lsns[:1]) {
+		t.Errorf("delivered %x before the failure, want the readable page's %x", got, lsns[:1])
 	}
 }
 
 func TestVolumeEachLogRecordFailsOnShortRunList(t *testing.T) {
-	image := threeRecordLog(t)[:3*testLogPageSize]
+	full, lsns := threeRecordLog(t)
+	end := int64((ringTestFirstPage + 1) * testLogPageSize)
 
-	// Runs for three pages under a log that declares five.
-	vol := newLogTestVolumeSized(t, image, 5*testLogPageSize)
+	// Runs for the ring's first page under a log that declares all of it.
+	vol := newLogTestVolumeSized(t, full[:end], uint64(len(full)))
 
-	lsns, err := collectLSNs(vol)
+	got, err := collectLSNs(vol)
 	if err == nil {
-		t.Fatalf("EachLogRecord = nil after delivering %v; want an error for the pages past the runs", lsns)
+		t.Fatalf("EachLogRecord = nil after delivering %v; want an error for the pages past the runs", got)
 	}
 
-	want := usnStretch{3 * testLogPageSize, 2 * testLogPageSize, SkipUnaddressable}
+	want := usnStretch{end, int64(len(full)) - end, SkipUnaddressable}
 	checkStreamError(t, err, logStreamName, want, ErrStreamUnaddressable)
-	if !reflect.DeepEqual(lsns, []uint64{0x100}) {
-		t.Errorf("delivered %v, want [0x100]", lsns)
+	if !reflect.DeepEqual(got, lsns[:1]) {
+		t.Errorf("delivered %x, want %x", got, lsns[:1])
 	}
 }
 
 func TestVolumeEachLogRecordReadableLogIsUnchanged(t *testing.T) {
-	vol := newLogTestVolume(t, threeRecordLog(t))
+	image, lsns := threeRecordLog(t)
+	vol := newLogTestVolume(t, image)
 
-	lsns, err := collectLSNs(vol)
+	got, err := collectLSNs(vol)
 	if err != nil {
 		t.Fatalf("EachLogRecord: %v", err)
 	}
-	if !reflect.DeepEqual(lsns, []uint64{0x100, 0x200, 0x300}) {
-		t.Errorf("delivered %v, want [0x100 0x200 0x300]", lsns)
+	if !reflect.DeepEqual(got, lsns) {
+		t.Errorf("delivered %x, want %x", got, lsns)
 	}
 }

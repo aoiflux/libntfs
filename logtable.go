@@ -1,6 +1,10 @@
 package libntfs
 
-import "fmt"
+import (
+	"cmp"
+	"fmt"
+	"slices"
+)
 
 // The open attribute table is what turns a log record's TargetAttribute from a
 // number into a file and a stream.
@@ -254,19 +258,59 @@ func (t *LogAttributeTable) Resolve(record *LogRecord) (LogOpenAttributeEntry, b
 // volume's $LogFile.
 //
 // Later dumps win over earlier ones, since the table they describe is the more
-// recent state. A checkpoint dumps the table and then the names of the
-// attributes in it, so each AttributeNamesDump names the entries of the table
-// dump just before it, and a resolved entry carries its stream name where it
-// has one. An entry whose checkpoint left no names dump in the log keeps the
-// name the same attribute had in an earlier checkpoint, or none.
+// recent state; later means a higher LSN, since the log holds its records in
+// ring order, not oldest first. A checkpoint dumps the table and then the names
+// of the attributes in it, and each AttributeNamesDump names the table dump its
+// ClientPreviousLSN links it to, so a resolved entry carries its stream name
+// where it has one. An entry whose checkpoint left no names dump in the log
+// keeps the name the same attribute had in an earlier checkpoint, or none.
 //
 // The log is circular, so a volume whose log has wrapped past its last dump
 // returns an empty table rather than an error: there is nothing wrong, the
 // information has simply been overwritten.
+//
+// Up to v0.3.6 dumps were applied in the order the log holds them, so where the
+// ring had wrapped an older checkpoint could win, and a names dump named the
+// table dump read just before it, which was not its own when that one was lost
+// (NTFS-W28).
 func (v *Volume) LogAttributeTable() (*LogAttributeTable, error) {
 	if v.IsClosed() {
 		return nil, ErrVolumeClosed
 	}
+
+	type tableDump struct {
+		lsn     uint64
+		entries []LogOpenAttributeEntry // nil if the dump would not parse
+	}
+	type namesDump struct {
+		names map[uint32]string
+		err   error
+	}
+	var tables []tableDump
+	namesFor := make(map[uint64]namesDump) // By the LSN of the table dump each names
+
+	err := v.EachLogRecord(func(record *LogRecord) error {
+		switch record.RedoOperation {
+		case LogOpOpenAttributeTableDump:
+			entries, err := ParseLogOpenAttributeTable(record.RedoData)
+			if err != nil {
+				entries = nil
+			}
+			tables = append(tables, tableDump{lsn: record.LSN, entries: entries})
+
+		case LogOpAttributeNamesDump:
+			// Every names dump in nine logs Windows wrote, 452 of them, links to
+			// its own table dump this way.
+			names, err := ParseLogAttributeNames(record.RedoData)
+			namesFor[record.ClientPreviousLSN] = namesDump{names: names, err: err}
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(tables, func(a, b tableDump) int { return cmp.Compare(a.lsn, b.lsn) })
 
 	table := &LogAttributeTable{byOffset: make(map[uint32]LogOpenAttributeEntry)}
 
@@ -275,44 +319,32 @@ func (v *Volume) LogAttributeTable() (*LogAttributeTable, error) {
 	// Windows 10 log gave $MFT's unnamed $BITMAP the "$SII" an older checkpoint
 	// held there (NTFS-W25).
 	names := make(map[openAttributeKey]string)
-	var awaitingNames []LogOpenAttributeEntry
 
-	// Dumps are applied in the order the log holds them, so the newest wins.
-	err := v.EachLogRecord(func(record *LogRecord) error {
-		switch record.RedoOperation {
-		case LogOpOpenAttributeTableDump:
-			// A dump the circular log clipped is skipped whole, which also leaves
-			// the names dump after it with no table to name.
-			awaitingNames = nil
-			entries, err := ParseLogOpenAttributeTable(record.RedoData)
-			if err != nil {
-				return nil
-			}
-			for _, entry := range entries {
-				table.byOffset[entry.Offset] = entry
-			}
-			awaitingNames = entries
-
-		case LogOpAttributeNamesDump:
-			dumped, err := ParseLogAttributeNames(record.RedoData)
-			for _, entry := range awaitingNames {
-				if !entry.InUse {
-					continue
-				}
-				if name, ok := dumped[entry.Offset]; ok {
-					names[entry.key()] = name
-				} else if err == nil {
-					// Only a dump read to its end says an attribute is unnamed.
-					delete(names, entry.key())
-				}
-			}
-			awaitingNames = nil
+	for _, dump := range tables {
+		// A dump that will not parse is skipped whole, and with it the names
+		// dump that names it.
+		if dump.entries == nil {
+			continue
+		}
+		for _, entry := range dump.entries {
+			table.byOffset[entry.Offset] = entry
 		}
 
-		return nil
-	})
-	if err != nil {
-		return nil, err
+		dumped, ok := namesFor[dump.lsn]
+		if !ok {
+			continue
+		}
+		for _, entry := range dump.entries {
+			if !entry.InUse {
+				continue
+			}
+			if name, ok := dumped.names[entry.Offset]; ok {
+				names[entry.key()] = name
+			} else if dumped.err == nil {
+				// Only a dump read to its end says an attribute is unnamed.
+				delete(names, entry.key())
+			}
+		}
 	}
 
 	for offset, entry := range table.byOffset {

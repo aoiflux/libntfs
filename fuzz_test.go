@@ -153,15 +153,167 @@ func FuzzParseLogRecord(f *testing.F) {
 	})
 }
 
-// FuzzEachLogRecord drives the page walker rather than a single record, so the
-// carry buffer that reassembles page-spanning records is exercised too.
+// FuzzEachLogRecord drives the whole walk rather than a single record, so the
+// ring layout, the records assembled across pages and the page scan a log with
+// no usable restart area falls back to are exercised too.
 func FuzzEachLogRecord(f *testing.F) {
-	f.Add(buildLogFileImage(f, buildLogRecord(1, LogRecordTypeClient,
-		buildNTFSLogData(LogOpCreateAttribute, LogOpNoop, 1, nil, []byte("seed"), nil))))
+	seed, _ := buildLogFileImage(f,
+		buildNTFSLogData(LogOpCreateAttribute, LogOpNoop, 1, nil, []byte("seed"), nil))
+	f.Add(seed)
+	f.Add(buildHealthyRing(f).image())
 	f.Add([]byte{})
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		_ = EachLogRecord(data, func(*LogRecord) error { return nil })
+	})
+}
+
+// FuzzEachLogRecordStrict damages one page of a log laid out the way Windows
+// lays one out, and holds the walks to what LogWalkConfig promises (NTFS-W27).
+// The restart pages are never touched: they give the layout, and so which
+// records the undamaged log holds, the listing a strict walk is checked
+// against, as FuzzWalkMFTStrict never touches the record holding the $MFT
+// $BITMAP.
+//
+// Whatever the page holds, no walk panics, fails to end or delivers a record
+// twice. A walk given OnSkip delivers what the default walk does and is told of
+// stretches that are never empty and lie in the log past its restart pages. A
+// walk given StopOnReadError returns nil exactly when OnSkip was told of
+// nothing, and has then delivered every record the undamaged log held;
+// otherwise it returns the first stretch's error, having delivered what came
+// before that stretch. An error from OnSkip comes back unchanged.
+func FuzzEachLogRecordStrict(f *testing.F) {
+	ctx := context.Background()
+	collect := func(into *[]uint64) func(*LogRecord) error {
+		return func(r *LogRecord) error {
+			*into = append(*into, r.LSN)
+			return nil
+		}
+	}
+
+	wrapped, _ := wrappedRing(f)
+	copyOnly, _ := copyOnlyRing(f)
+	var bases [][]byte
+	var held [][]uint64
+	for _, b := range []*ringLog{buildHealthyRing(f), wrapped, remountedRing(f), copyOnly} {
+		image := b.image()
+		var lsns []uint64
+		if err := EachLogRecordWithConfig(ctx, image, LogWalkConfig{StopOnReadError: true}, collect(&lsns)); err != nil {
+			f.Fatalf("undamaged base %d: %v", len(bases), err)
+		}
+		bases, held = append(bases, image), append(held, lsns)
+	}
+
+	// Pages are numbered past the restart pages, so ring page i is
+	// ringTestFirstPage-logRestartPages+i.
+	ring := uint8(ringTestFirstPage - logRestartPages)
+	recordLSNRound := uint16(testLogDataStart + 3) // A byte of the first record's round
+
+	// base, page, offset in it, bytes to XOR there, zero its sector, blank it
+	// as if never written.
+	f.Add(uint8(0), ring, uint16(0), []byte{}, false, false)
+	f.Add(uint8(0), ring+1, uint16(UpdateSequenceStride-1), []byte{0xFF}, false, false)
+	f.Add(uint8(0), ring+2, recordLSNRound, []byte{0x01}, false, false)
+	f.Add(uint8(0), ring+3, uint16(0x18), []byte{0x08}, false, false) // Where the page's last record ends
+	f.Add(uint8(0), ring+4, uint16(0x20), []byte{0x40}, false, false) // Which record that is
+	f.Add(uint8(0), ring+5, uint16(0), []byte{}, false, true)
+	f.Add(uint8(0), uint8(0), uint16(testLogDataStart), []byte{0x01}, false, false)
+	f.Add(uint8(1), ring, uint16(0), []byte{}, true, false)
+	f.Add(uint8(2), ring+2, uint16(0), []byte{}, false, true)
+	f.Add(uint8(3), uint8(logV1CopyPages), recordLSNRound, []byte{0x01}, false, false)
+
+	f.Fuzz(func(t *testing.T, which, page uint8, offset uint16, xor []byte, zeroSector, blank bool) {
+		base := int(which) % len(bases)
+		image := slices.Clone(bases[base])
+		pages := len(image) / testLogPageSize
+		p := logRestartPages + int(page)%(pages-logRestartPages)
+		damaged := image[p*testLogPageSize : (p+1)*testLogPageSize]
+		if blank {
+			for i := range damaged {
+				damaged[i] = logUnwrittenByte
+			}
+		}
+		at := int(offset) % testLogPageSize
+		for i, b := range xor {
+			if at+i >= len(damaged) {
+				break
+			}
+			damaged[at+i] ^= b
+		}
+		if zeroSector {
+			sector := at / UpdateSequenceStride * UpdateSequenceStride
+			clear(damaged[sector : sector+UpdateSequenceStride])
+		}
+		once := func(mode string, lsns []uint64) {
+			if sorted := slices.Sorted(slices.Values(lsns)); len(slices.Compact(sorted)) != len(lsns) {
+				t.Fatalf("%s walk with page %d damaged delivered a record twice: %x", mode, p, lsns)
+			}
+		}
+
+		var plain []uint64
+		if err := EachLogRecordWithConfig(ctx, image, LogWalkConfig{}, collect(&plain)); err != nil {
+			t.Fatalf("default walk with page %d damaged: %v", p, err)
+		}
+		once("default", plain)
+
+		var reported []uint64
+		var stretches []StreamError
+		before := -1 // Records delivered when the first stretch was reported
+		err := EachLogRecordWithConfig(ctx, image, LogWalkConfig{
+			OnSkip: func(offset, length int64, reason SkipReason, err error) error {
+				var stretch *StreamError
+				if !errors.As(err, &stretch) || stretch.Offset != offset || stretch.Length != length ||
+					stretch.Reason != reason || stretch.Stream != "" {
+					t.Fatalf("OnSkip(%d, %d, %s) with %v, want the *StreamError naming the same", offset, length, reason, err)
+				}
+				if length <= 0 || offset < logRestartPages*testLogPageSize || offset+length > int64(len(image)) {
+					t.Fatalf("stretch %d+%d outside the log's %d bytes past its restart pages", offset, length, len(image))
+				}
+				if before < 0 {
+					before = len(reported)
+				}
+				stretches = append(stretches, *stretch)
+				return nil
+			},
+		}, collect(&reported))
+		if err != nil {
+			t.Fatalf("OnSkip walk with page %d damaged: %v", p, err)
+		}
+		if !slices.Equal(reported, plain) {
+			t.Fatalf("OnSkip walk delivered %x, the default walk %x", reported, plain)
+		}
+
+		var strict []uint64
+		err = EachLogRecordWithConfig(ctx, image, LogWalkConfig{StopOnReadError: true}, collect(&strict))
+		if len(stretches) == 0 {
+			if err != nil || !slices.Equal(strict, plain) {
+				t.Fatalf("StopOnReadError walk = %v delivering %x; OnSkip was told of nothing, so want nil delivering %x", err, strict, plain)
+			}
+			for _, lsn := range held[base] {
+				if !slices.Contains(strict, lsn) {
+					t.Fatalf("StopOnReadError walk returned nil with page %d damaged, having lost LSN 0x%X of base %d", p, lsn, base)
+				}
+			}
+			return
+		}
+
+		var refused *StreamError
+		if !errors.As(err, &refused) || refused.Offset != stretches[0].Offset ||
+			refused.Length != stretches[0].Length || refused.Reason != stretches[0].Reason {
+			t.Fatalf("StopOnReadError walk = %v, want the first stretch %+v", err, stretches[0])
+		}
+		if !slices.Equal(strict, reported[:before]) {
+			t.Fatalf("StopOnReadError walk delivered %x before failing, want the %x delivered before the first stretch", strict, reported[:before])
+		}
+
+		stop := errors.New("stop")
+		var stopped []uint64
+		err = EachLogRecordWithConfig(ctx, image, LogWalkConfig{
+			OnSkip: func(int64, int64, SkipReason, error) error { return stop },
+		}, collect(&stopped))
+		if err != stop || !slices.Equal(stopped, strict) {
+			t.Fatalf("OnSkip stopping = %v delivering %x, want its own error delivering %x", err, stopped, strict)
+		}
 	})
 }
 

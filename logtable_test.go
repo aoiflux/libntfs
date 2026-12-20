@@ -352,14 +352,10 @@ func TestVolumeLogAttributeTable(t *testing.T) {
 	)
 	names := buildAttributeNamesDump(map[uint32]string{0x40: "$I30"}, 0x40)
 
-	records := append(
-		buildLogRecord(0x100, LogRecordTypeClient,
-			buildNTFSLogData(LogOpOpenAttributeTableDump, LogOpNoop, 0, nil, dump, nil)),
-		buildLogRecord(0x101, LogRecordTypeClient,
-			buildNTFSLogData(LogOpAttributeNamesDump, LogOpNoop, 0, nil, names, nil))...,
-	)
-
-	vol := newLogTestVolume(t, buildLogFileImage(t, records))
+	image, _ := buildLogFileImage(t,
+		buildNTFSLogData(LogOpOpenAttributeTableDump, LogOpNoop, 0, nil, dump, nil),
+		buildNTFSLogData(LogOpAttributeNamesDump, LogOpNoop, 0, nil, names, nil))
+	vol := newLogTestVolume(t, image)
 
 	table, err := vol.LogAttributeTable()
 	if err != nil {
@@ -411,7 +407,8 @@ func TestVolumeLogAttributeTableNamesStayWithTheirCheckpoint(t *testing.T) {
 	namesDump := func(offset uint32, name string) dump {
 		return dump{LogOpAttributeNamesDump, buildAttributeNamesDump(map[uint32]string{offset: name}, offset)}
 	}
-	// A table dump the circular log clipped to less than its own header.
+	// A table dump cut to less than its own header, as the old walk could read
+	// one where the ring had overwritten its start.
 	clippedTableDump := dump{LogOpOpenAttributeTableDump, buildOpenAttributeTableDump(mftData, rootIndex)[:8]}
 
 	tests := []struct {
@@ -465,12 +462,13 @@ func TestVolumeLogAttributeTableNamesStayWithTheirCheckpoint(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var records []byte
-			for i, d := range tt.dumps {
-				records = append(records, buildLogRecord(uint64(0x100+i), LogRecordTypeClient,
-					buildNTFSLogData(d.op, LogOpNoop, 0, nil, d.data, nil))...)
+			// Each names dump follows the table dump it names, and so links to it.
+			var records [][]byte
+			for _, d := range tt.dumps {
+				records = append(records, buildNTFSLogData(d.op, LogOpNoop, 0, nil, d.data, nil))
 			}
-			vol := newLogTestVolume(t, buildLogFileImage(t, records))
+			image, _ := buildLogFileImage(t, records...)
+			vol := newLogTestVolume(t, image)
 
 			table, err := vol.LogAttributeTable()
 			if err != nil {
@@ -489,9 +487,8 @@ func TestVolumeLogAttributeTableNamesStayWithTheirCheckpoint(t *testing.T) {
 }
 
 func TestVolumeLogAttributeTableClosedVolume(t *testing.T) {
-	vol := newLogTestVolume(t, buildLogFileImage(t,
-		buildLogRecord(1, LogRecordTypeClient,
-			buildNTFSLogData(LogOpNoop, LogOpNoop, 0, nil, nil, nil))))
+	image, _ := buildLogFileImage(t, buildNTFSLogData(LogOpNoop, LogOpNoop, 0, nil, nil, nil))
+	vol := newLogTestVolume(t, image)
 
 	if err := vol.Close(); err != nil {
 		t.Fatalf("Close failed: %v", err)

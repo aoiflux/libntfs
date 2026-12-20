@@ -147,7 +147,7 @@ go build
      writes any of it, so a refused write changes nothing
    - Nothing in the read API calls into it; keep it that way
 
-12. **Stream walks** (`streams.go`, `usn.go`, `logfile.go`, `secure.go`)
+12. **Stream walks** (`streams.go`, `usn.go`, `logfile.go`, `logring.go`, `secure.go`)
    - `readStreamChunks` is the one chunked reader for `$J`, `$LogFile` and
      `$SDS`. A failed chunk is retried a cluster (or log page) at a time, and
      each piece that will not read, or lies past the run list, goes to a `lose`
@@ -158,9 +158,21 @@ go build
      which security IDs exist; a listed ID that the scan of `$SDS` did not
      yield is read from where `$SII` places it, then from its mirror 256 KiB
      away, and only then counted as damaged
-   - The `$LogFile` walk is best effort: it stops loudly on a failed read but
-     has no strict or skip option until a log Windows wrote can prove a model
-     of which fragments a healthy log holds
+   - `logWalk` (`logring.go`) walks `$LogFile` by the layout the log file
+     service writes, set out at the top of the file: a record's LSN gives its
+     offset and round, page headers name where records end, and the restart
+     area's current LSN names the newest record. The default walk and the
+     `LogWalkConfig` options place records with the same code; they differ in
+     what `report` does with a stretch, and a default walk stops at a page that
+     will not read. Each rule was checked on nine logs Windows
+     wrote; a change to one must pass `TestCorpusLogWalkIsWhole` on real logs,
+     since the fixtures only hold what the tests' own builder writes
+   - Only a log with no readable restart area falls back to
+     `eachLogRecordByPageScan`, which reads each page for whatever parses, and
+     a walk given either option refuses such a log instead
+   - `LogAttributeTable` (`logtable.go`) applies table dumps in LSN order and
+     pairs each names dump with its table dump by `ClientPreviousLSN`, since a
+     circular log returns its records in ring order
 
 ## Thread Safety
 

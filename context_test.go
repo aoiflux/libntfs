@@ -64,8 +64,8 @@ func TestVolumeEachUSNRecordContextCancellation(t *testing.T) {
 }
 
 func TestEachLogRecordContextCancellation(t *testing.T) {
-	image := buildLogFileImage(t, buildLogRecord(0x600, LogRecordTypeClient,
-		buildNTFSLogData(LogOpInitializeFileRecordSegment, LogOpNoop, 5, nil, []byte("x"), nil)))
+	image, _ := buildLogFileImage(t,
+		buildNTFSLogData(LogOpInitializeFileRecordSegment, LogOpNoop, 5, nil, []byte("x"), nil))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -85,8 +85,9 @@ func TestEachLogRecordContextCancellation(t *testing.T) {
 }
 
 func TestVolumeEachLogRecordContextCancellation(t *testing.T) {
-	vol := newLogTestVolume(t, buildLogFileImage(t, buildLogRecord(0x600, LogRecordTypeClient,
-		buildNTFSLogData(LogOpInitializeFileRecordSegment, LogOpNoop, 5, nil, []byte("x"), nil))))
+	image, _ := buildLogFileImage(t,
+		buildNTFSLogData(LogOpInitializeFileRecordSegment, LogOpNoop, 5, nil, []byte("x"), nil))
+	vol := newLogTestVolume(t, image)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -114,13 +115,12 @@ func TestEachLogRecordContextStopsMidWalk(t *testing.T) {
 	// for the walk to stop at.
 	const records = 200
 
-	var stream []byte
+	var stream [][]byte
 	for i := range records {
-		stream = append(stream, buildLogRecord(uint64(0x600+i), LogRecordTypeClient,
-			buildNTFSLogData(LogOpNoop, LogOpNoop, int64(i), nil, nil, nil))...)
+		stream = append(stream, buildNTFSLogData(LogOpNoop, LogOpNoop, int64(i), nil, nil, nil))
 	}
 
-	image := buildLogFileImage(t, stream)
+	image, _ := buildLogFileImage(t, stream...)
 
 	want := 0
 	if err := EachLogRecord(image, func(*LogRecord) error {
@@ -156,8 +156,8 @@ func TestEachLogRecordContextStopsMidWalk(t *testing.T) {
 // uncancelled context must walk exactly as far as no context at all.
 func TestContextVariantsWalkToCompletion(t *testing.T) {
 	journal := buildUSNJournal(t, 0, usnTestRecords(t)...)
-	logImage := buildLogFileImage(t, buildLogRecord(0x600, LogRecordTypeClient,
-		buildNTFSLogData(LogOpInitializeFileRecordSegment, LogOpNoop, 5, nil, []byte("x"), nil)))
+	logImage, _ := buildLogFileImage(t,
+		buildNTFSLogData(LogOpInitializeFileRecordSegment, LogOpNoop, 5, nil, []byte("x"), nil))
 
 	usnVol := newUSNTestVolume(t, journal, 1)
 	logVol := newLogTestVolume(t, logImage)
@@ -242,8 +242,7 @@ func logCounter(count func()) func(*LogRecord) error {
 // no deadline.
 func TestContextVariantsAcceptNilContext(t *testing.T) {
 	journal := buildUSNJournal(t, 0, usnTestRecords(t)...)
-	logImage := buildLogFileImage(t, buildLogRecord(0x600, LogRecordTypeClient,
-		buildNTFSLogData(LogOpNoop, LogOpNoop, 0, nil, nil, nil)))
+	logImage, _ := buildLogFileImage(t, buildNTFSLogData(LogOpNoop, LogOpNoop, 0, nil, nil, nil))
 
 	//nolint:staticcheck // Passing nil is exactly what is under test.
 	if err := EachUSNRecordContext(nil, journal, func(*USNRecord) error { return nil }); err != nil {

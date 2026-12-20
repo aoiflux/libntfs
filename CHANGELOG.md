@@ -5,10 +5,10 @@ All notable changes to libntfs are recorded here. Versions follow the git tags.
 ## v0.4.0
 
 MFT walks can now promise not to lose part of a volume without saying so, and a
-`$MFT` that continues in extension records is read whole. The change journal
-and `$Secure` walks make the same promise, and no walk, listing, read or lookup
-now returns nil, a short value or "not found" after losing part of what it
-read. A file no longer takes on attributes from an extension record another
+`$MFT` that continues in extension records is read whole. The change journal,
+`$Secure` and `$LogFile` walks make the same promise, and no walk, listing,
+read or lookup now returns nil, a short value or "not found" after losing part
+of what it read. A file no longer takes on attributes from an extension record another
 file now owns, and a live file whose `$STANDARD_INFORMATION` is lost is
 reported rather than delivered as if it had no timestamps. Nothing is read from
 outside the volume any more, a file whose runs end early no longer reads as a
@@ -18,8 +18,10 @@ writes nothing. Bytes past a stream's valid data length read as zeros, as
 Windows reads them, and a deduplicated, HSM or placeholder file whose content is
 not all in its stream is refused, as a WOF-compacted file already was. A file
 whose record has lost its unnamed `$DATA` no longer reads as empty, or as one of
-its alternate streams. A name in the `$LogFile`'s open attribute table no
-longer passes from an older checkpoint to the attribute that reused its slot.
+its alternate streams. The `$LogFile` walk delivers each record of a healthy
+log once, where it delivered hundreds twice and missed some, and the log's open
+attribute table is built from its newest checkpoint, with no name passing from
+an older one to the attribute that reused its slot.
 
 A walk given `WalkConfig.StopOnReadError` either delivers every live MFT record
 whole, live meaning the `$MFT`'s own `$BITMAP` marks it in use, or returns an
@@ -46,10 +48,23 @@ against `$SII`, the index of every security ID in use. With `StopOnReadError` it
 delivers every ID `$SII` lists or returns the `*SecurityDescriptorError` of the
 first it cannot, and `OnSkip` receives each such ID. Without a usable `$SII`,
 either option fails the walk with `ErrInvalidSecurityIndex` before anything is
-delivered. The `$LogFile` walk stays best effort, with no such options, until a
-log Windows wrote can prove which fragments a healthy log holds. Every walk,
-with or without options, now fails rather than returning nil when a read fails
-or a run list ends before its stream does.
+delivered.
+
+`LogWalkConfig` gives the same two options to `$LogFile`. A log walk given
+`StopOnReadError` either delivers every record the log holds whole, or returns a
+`*StreamError` naming the first stretch of the log that held, or may have held,
+a record it cannot deliver, after delivering those before it. `OnSkip` receives
+each such stretch's offset, length, reason and error. A circular log always
+holds bytes that are not records, and the walk tells them from lost records by
+the layout the log file service writes, checked on nine logs Windows wrote: the
+stale bytes after a page's last record, the end of a record a newer pass over
+the ring overwrote, and pages never written are not stretches. Without a usable
+restart area, either option fails the walk with `ErrInvalidLogRestartArea`
+before anything is delivered. All nine logs were shut down cleanly; a log from a
+running machine is walked by the same rules, and the `LogWalkConfig`
+documentation lists the damage that reads exactly as a healthy log does. Every
+walk, with or without options, now fails rather than returning nil when a read
+fails or a run list ends before its stream does.
 
 ### Fixed
 
@@ -255,11 +270,33 @@ or a run list ends before its stream does.
   a later checkpoint therefore took the name an earlier one had there: on a
   Windows 10 volume, `$MFT`'s unnamed `$BITMAP` resolved as `$BITMAP:$SII`. A
   checkpoint dumps the open attribute table and then the names of its
-  attributes, so each names dump now names only the table dump before it, and a
-  name stays with the attribute it was dumped for. An attribute still open in a
-  checkpoint whose names dump the log does not hold keeps its earlier name; any
-  other entry from that checkpoint has none. The fault predates v0.4.0; only a
-  log Windows wrote showed it.
+  attributes, so each names dump now names only its own table dump (W28 says
+  how it is found), and a name stays with the attribute it was dumped for. An
+  attribute still open in a checkpoint whose names dump the log does not hold
+  keeps its earlier name; any other entry from that checkpoint has none. The
+  fault predates v0.4.0; only a log Windows wrote showed it.
+- **NTFS-W26.** The `$LogFile` walk read every record page for whatever parsed
+  as a record, which a circular log defeats. On nine logs Windows wrote it
+  delivered hundreds of records twice per log, from the copies of recent pages
+  the log keeps ahead of its ring, and delivered bytes that were never a
+  record: stale bytes past a page's last record, and records assembled from a
+  page that did not continue them. It missed the record that wraps from the
+  ring's last page to its first, and the record after a page whose last record
+  left too little room for another, since it carried the page's stale tail
+  into the next. It also took an LSN's round from the wrong bits. The walk now
+  follows the layout the log file service writes: the restart area places the
+  ring, a record's LSN gives its offset and round, page headers say where
+  records end, and the restart area's current LSN names the newest record. Each
+  record is delivered once, the ring's in file order and then those only the
+  copies hold, oldest first. A log with no readable restart area is still read
+  page by page.
+- **NTFS-W28.** `LogAttributeTable` applied the open attribute table dumps in
+  the order the walk delivered them, and gave each names dump to the table dump
+  read just before it. Where the ring had wrapped, an older checkpoint then won
+  over a newer one, as it did on eight of the nine logs, and a names dump whose
+  own table dump the log had lost named the one before it. Dumps are now
+  applied in LSN order, and each names dump names the table dump its
+  `ClientPreviousLSN` links it to, as all 452 names dumps in the nine logs do.
 
 ### Changed
 
@@ -340,9 +377,20 @@ or a run list ends before its stream does.
 - `EachSecurityDescriptor` now delivers the descriptors it could read before
   it reports what it could not; before, any read failure in `$SDS` delivered
   nothing.
-- `SkipReason` now also names what the change journal and `$Secure` walks pass
-  over, and gains `SkipTruncatedRecord`. A caller that maps reasons should
-  treat one it does not know as damage, as before.
+- `SkipReason` now also names what the change journal, `$Secure` and
+  `$LogFile` walks pass over, and gains `SkipTruncatedRecord`. A caller that
+  maps reasons should treat one it does not know as damage, as before.
+- **The `$LogFile` walk's output changes on healthy logs (W26).**
+  `EachLogRecord`, `EachLogRecordContext` and their `Volume` forms deliver each
+  record once, where they delivered hundreds twice, and now include the record
+  that wraps from the ring's last page to its first. Records come in ring
+  order, then those only the copies of recent pages hold, oldest first; sort by
+  `LSN` for a timeline, as before. A caller that counted records will see
+  fewer, and `GroupLogTransactions` over them sees each operation once. On a
+  damaged log, a record whose length runs over the next record is passed over,
+  and the record it ran over is delivered.
+- `LogAttributeTable` can resolve an attribute differently on a log whose ring
+  has wrapped, since the newest checkpoint now wins (W28).
 
 ### Added
 
@@ -382,6 +430,10 @@ or a run list ends before its stream does.
   `ReparsePointStorageSync` and `ReparsePointOneDrive`, which `TagName` now
   names.
 - `ErrDataStreamLost` (W24).
+- **NTFS-W27.** `LogWalkConfig`, with `EachLogRecordWithConfig` for a buffer
+  and `(*Volume).EachLogRecordWithConfig` for a volume, whose `OnSkip`
+  receives each lost stretch's offset and length in `$LogFile`; and
+  `ErrInvalidLogRestartArea`, which wraps `ErrInvalidLogRecord`.
 
 ### Documented
 
@@ -390,9 +442,12 @@ or a run list ends before its stream does.
   and its limit, and the three-way lookup by record number. It ends with a
   table of what every other walk promises.
 - The README's change journal and access control sections give each walk's
-  reasons and what `err` matches. The transaction log section says why that
-  walk is best effort, and the error handling section covers reads that come
-  back short.
+  reasons and what `err` matches. The transaction log section says how its
+  walk tells a lost record from the bytes every circular log holds that are not
+  records, and what damage no walk can see; the error handling section covers
+  reads that come back short.
+- The layout rules the `$LogFile` walk follows are set out at the top of
+  `logring.go`, each with what proved it.
 - The README says what a record delivered whole holds, how a report flags an
   incomplete fragment map, and that the volume `Name` is still filled best
   effort, empty when `$Volume` cannot be read.
@@ -431,7 +486,31 @@ or a run list ends before its stream does.
   `TestWalkUSNRecordsCarriesAcrossChunkBoundary` along with the internal
   function it called).
 - The transaction log: an unreadable page and a short run list now fail, and a
-  readable log walks as before.
+  readable log delivers all its records.
+- Logs laid out as the log file service writes them: a record across pages, the
+  record that wraps from the ring's last page to its first, a short page tail,
+  sessions that cross rounds, and records only a copy holds, each delivered once
+  (W26). Every stretch reason from a buffer and from a volume, among them the
+  newest session's lost page, an older round where the newest wrote, a record
+  whose length runs over the next and one no longer where its LSN says; each
+  refused by `StopOnReadError`, an `OnSkip` error that stops the walk, a default
+  walk that passes over damage, healthy logs that report nothing, an unusable
+  restart area refused, and concurrent walks with separate callbacks (W27).
+- `LogAttributeTable` on a ring that has wrapped, which takes the newest
+  checkpoint, and a names dump whose own table dump the log lost (W28).
+- Fuzz target `FuzzEachLogRecordStrict`. The default walk delivers no record
+  twice and `OnSkip` never changes what it delivers. Every stretch lies inside
+  the log, past its restart pages. With no stretch, the strict walk delivers
+  every record the undamaged log held; otherwise it stops at the first stretch
+  having delivered exactly what came before. Four inputs it failed on are kept
+  as seeds.
+- `buildLogRecord` no longer invents the previous and undo-next LSNs a record
+  names, since the walk now checks that a record named there lay where its LSN
+  says; the log tests build their logs with a restart area and each record at
+  the offset its LSN gives.
+- `TestCorpusLogWalkIsWhole`: on a real volume the default, `StopOnReadError`
+  and `OnSkip` log walks deliver the same records, each once, and report
+  nothing.
 - `$Secure`: an unreadable first copy read from its mirror, an unreadable
   mirror and a short run list that fail, a descriptor the scan steps over found
   through `$SII`, damaged told from absent, every reason, `$SII` as the
@@ -509,7 +588,9 @@ or a run list ends before its stream does.
 - The corpus tests passed on six NTFS volumes Windows wrote: the system and
   recovery volumes of Windows 10 20H2 and Windows Server 2016, and two Windows
   10 data volumes. The strict walk skipped none of the 93,604 and 106,265
-  records on the two system volumes.
+  records on the two system volumes, and the `$LogFile` walks reported nothing
+  on any of the six, delivering 413,338 and 407,228 log records on the system
+  volumes, each once.
 - `TestCorpusMatchesFsagenSums` checks a volume fsagen wrote against the
   `SHA256SUMS` it keeps beside it: every file and stream listed reads back by
   its path with that SHA-256, every live file a strict `WalkFiles` delivers is

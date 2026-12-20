@@ -493,6 +493,57 @@ func TestCorpusLogFile(t *testing.T) {
 	}
 }
 
+// TestCorpusLogWalkIsWhole holds a log Windows wrote to the rules the $LogFile
+// walk relies on (NTFS-W26, NTFS-W27): every record once, and nothing a walk
+// given StopOnReadError or OnSkip takes for a record the log has lost. The
+// fixtures prove those rules only on logs the tests build. A log never written,
+// as on a volume fsagen formats, holds no record and passes with none.
+func TestCorpusLogWalkIsWhole(t *testing.T) {
+	vol := openCorpus(t)
+
+	collect := func(cfg LogWalkConfig) ([]uint64, error) {
+		var lsns []uint64
+		err := vol.EachLogRecordWithConfig(context.Background(), cfg, func(r *LogRecord) error {
+			lsns = append(lsns, r.LSN)
+			return nil
+		})
+		return lsns, err
+	}
+
+	plain, err := collect(LogWalkConfig{})
+	if err != nil {
+		t.Fatalf("default walk: %v", err)
+	}
+	if sorted := slices.Sorted(slices.Values(plain)); len(slices.Compact(sorted)) != len(plain) {
+		t.Fatalf("default walk delivered %d records, some of them twice", len(plain))
+	}
+
+	strict, err := collect(LogWalkConfig{StopOnReadError: true})
+	if err != nil {
+		t.Fatalf("StopOnReadError walk on a healthy log: %v", err)
+	}
+	if !slices.Equal(strict, plain) {
+		t.Fatalf("StopOnReadError walk delivered %d records, the default walk %d", len(strict), len(plain))
+	}
+
+	var stretches []string
+	reported, err := collect(LogWalkConfig{OnSkip: func(offset, length int64, reason SkipReason, err error) error {
+		stretches = append(stretches, fmt.Sprintf("%d bytes at 0x%X (%s): %v", length, offset, reason, err))
+		return nil
+	}})
+	if err != nil {
+		t.Fatalf("OnSkip walk: %v", err)
+	}
+	if len(stretches) != 0 {
+		t.Fatalf("OnSkip called %d times on a healthy log:\n%s", len(stretches), strings.Join(stretches, "\n"))
+	}
+	if !slices.Equal(reported, plain) {
+		t.Fatalf("OnSkip walk delivered %d records, the default walk %d", len(reported), len(plain))
+	}
+
+	t.Logf("%d log records, each once, none lost", len(plain))
+}
+
 // TestCorpusUSNJournal covers the change journal, if the volume has one. A
 // freshly formatted volume may not until something enables it.
 func TestCorpusUSNJournal(t *testing.T) {

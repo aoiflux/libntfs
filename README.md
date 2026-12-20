@@ -208,6 +208,11 @@ Current limitations:
 - $LogFile is read, not replayed: records are decoded and handed over, but
   reconstructing file content from redo data, undoing to a consistent state, and
   replaying transactions are out of scope
+- The $LogFile walk's layout rules were proven on logs Windows shut down
+  cleanly. A log from a running machine, such as a checkpoint of a live virtual
+  machine, is walked by the same rules; until one has been tested, a walk given
+  StopOnReadError or OnSkip may report a stretch there, such as a page torn by
+  the write the snapshot interrupted, that NTFS's own recovery would accept
 - $LogFile dirty page and transaction table entries are exposed raw rather than
   decoded; the open attribute table is decoded, so LogRecord.TargetAttribute
   resolves to a file and stream through (*Volume).LogAttributeTable
@@ -357,10 +362,13 @@ Log-level:
 - ParseLogRecord(buf []byte) (*LogRecord, int, error)
 - EachLogRecord(buf []byte, fn func(*LogRecord) error) error
 - EachLogRecordContext(ctx context.Context, buf []byte, fn func(*LogRecord) error) error
+- EachLogRecordWithConfig(ctx context.Context, buf []byte, cfg LogWalkConfig, fn func(*LogRecord) error) error
 - (*Volume).OpenLogFile() (*File, error)
 - (*Volume).LogRestartArea() (*LogRestartArea, error)
 - (*Volume).EachLogRecord(fn func(*LogRecord) error) error
 - (*Volume).EachLogRecordContext(ctx context.Context, fn func(*LogRecord) error) error
+- (*Volume).EachLogRecordWithConfig(ctx context.Context, cfg LogWalkConfig, fn func(*LogRecord) error) error
+- LogWalkConfig.StopOnReadError, LogWalkConfig.OnSkip, ErrInvalidLogRestartArea
 - GroupLogTransactions(records []*LogRecord) []LogTransaction
 - (*Volume).LogAttributeTable() (*LogAttributeTable, error)
 - (*LogAttributeTable).Resolve(record *LogRecord) (LogOpenAttributeEntry, bool)
@@ -710,7 +718,7 @@ The other walks keep their own versions of this guarantee:
 | `ReadDir`, `ListFiles`, `ListDirectories` | `Options.Strict` | Lists what it could read and returns a `*PartialDirError` for the rest, including fallback and size losses (the `ReadDir` notes under [API Highlights](#api-highlights)) |
 | `EachUSNRecordWithConfig` | `USNWalkConfig` ([USN Change Journal](#usn-change-journal)) | Passes over records that do not parse; a failed read or a short run list returns a `*StreamError` |
 | `EachSecurityDescriptorWithConfig` | `SecurityWalkConfig` ([Alternate Data Streams and Access Control](#alternate-data-streams-and-access-control)) | Delivers every descriptor it could read, then returns a `*StreamError` for each stretch of `$SDS` it could not |
-| `EachLogRecord` | None yet | Best effort: it passes over what does not parse; a failed read or a short run list returns a `*StreamError` ([Transaction Log](#transaction-log-logfile)) |
+| `EachLogRecordWithConfig` | `LogWalkConfig` ([Transaction Log](#transaction-log-logfile)) | Delivers each record the log holds once, placed by its restart area, passing over what it cannot deliver; a failed read or a short run list returns a `*StreamError` |
 
 No walk returns nil after stopping early: a read that fails, or a run list
 that ends before the stream does, is always an error.
@@ -1252,7 +1260,8 @@ Two things are worth knowing before building on this.
 
 **The log is circular.** It holds the most recent operations and overwrites the
 oldest, so records arrive in whatever order the ring currently holds rather than
-oldest-first. Sort by `LSN` for a timeline.
+oldest-first, and records that survive only in the copies of recent pages the
+log keeps ahead of its ring come last. Sort by `LSN` for a timeline.
 
 **libntfs reads the log; it does not replay it.** `RedoData` and `UndoData` are
 handed over as NTFS wrote them — for an `UpdateResidentValue`, the attribute
@@ -1260,21 +1269,49 @@ bytes after and before the change. Interpreting them depends entirely on the
 operation, and reconstructing file content from redo data, undoing to a
 consistent state, and replaying transactions are deliberately out of scope.
 
-Records split across a page boundary are reassembled. The log's data area is one
+Records split across a page boundary are reassembled, including the one that
+runs off the ring's last page on to its first. The log's data area is one
 logical byte stream chopped into fixed-size pages, each with its own header and
-update sequence, so a record can start near the end of one page and finish in the
-next. Damaged and uninitialised pages are skipped rather than ending the walk.
+update sequence, so a record can start near the end of one page and finish in
+the next. Each record is delivered once: a record's LSN says where it lies, and
+the walk delivers it only from there, or from a copy of its page when the ring
+no longer holds it.
 
-**The log walk is best effort.** Unlike the walks above, it promises no
-completeness, and it has no `StopOnReadError` or `OnSkip`. A healthy log, being
-circular, holds fragments that do not parse: stale bytes after each page's last
-record, and the tail of a record whose start the ring overwrote. Telling those
-from damage takes a model of the log's layout that only a log Windows wrote can
-prove, so until one does the walk passes over everything that does not parse.
-What it does guarantee is that it never stops early in silence: a read that
-fails, or a run list that ends before `$LogFile` does, returns a `*StreamError`
-naming the page where it happened, after every record before it has been
-delivered. Up to v0.3.6 the walk stopped there and returned nil.
+**Walking it whole.** A healthy log, being circular, holds bytes that do not
+parse: stale bytes after each page's last record, and the end of a record whose
+start the ring overwrote. The walk follows the layout the log file service
+writes, checked on nine logs Windows wrote, so it tells those from a record the
+log has lost. `EachLogRecordWithConfig` takes the same two options as the other
+walks:
+
+```go
+err := vol.EachLogRecordWithConfig(ctx, libntfs.LogWalkConfig{
+    OnSkip: func(offset, length int64, reason libntfs.SkipReason, err error) error {
+        fmt.Printf("lost %d bytes of $LogFile at %d: %s: %v\n", length, offset, reason, err)
+        return nil
+    },
+}, func(r *libntfs.LogRecord) error {
+    return nil
+})
+```
+
+`OnSkip` is called once for each stretch of the log that held, or may have
+held, a record the walk cannot deliver: a page that will not read
+(`SkipReadError`) or lies past the run list (`SkipUnaddressable`), a page whose
+update sequence fails (`SkipTornRecord`), a page whose records are not where
+their LSNs and header say, or that the newest session should have written but
+did not (`SkipCorruptRecord`), and a record cut short (`SkipTruncatedRecord`).
+`StopOnReadError` returns the first stretch as a `*StreamError` instead, after
+every record before it, so a nil return means every record the log holds was
+delivered whole. Either option refuses at once, with `ErrInvalidLogRestartArea`,
+a log whose restart area cannot be read or does not describe its ring. The
+default walk passes over stretches but still returns a `*StreamError` for a
+read that fails or a run list that ends before `$LogFile` does; up to v0.3.6 it
+stopped there and returned nil.
+
+Some damage reads exactly as a healthy log does, and the `LogWalkConfig`
+documentation lists it: for example, pages at the far end of what the log has
+written that read as never written look like pages it never reached.
 
 ### Transactions
 

@@ -1,0 +1,7 @@
+go test fuzz v1
+byte('\'')
+byte('!')
+uint16(501)
+[]byte("0")
+bool(true)
+bool(true)

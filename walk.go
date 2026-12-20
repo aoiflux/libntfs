@@ -32,16 +32,17 @@ import (
 
 // SkipReason names why a walk did not deliver something it should have: a live
 // MFT record (WalkConfig.OnSkip), a stretch of the change journal
-// (USNWalkConfig.OnSkip), or a security descriptor $Secure:$SII lists
-// (SecurityWalkConfig.OnSkip). The type, and SkipReadError's value, are those
-// of libfat and libxfat, so a caller of all three maps them once. A caller
-// should treat a reason it does not know as damage, since later releases may
-// add reasons.
+// (USNWalkConfig.OnSkip), a security descriptor $Secure:$SII lists
+// (SecurityWalkConfig.OnSkip), or a stretch of $LogFile (LogWalkConfig.OnSkip).
+// The type, and SkipReadError's value, are those of libfat and libxfat, so a
+// caller of all three maps them once. A caller should treat a reason it does
+// not know as damage, since later releases may add reasons.
 //
 // There is no reason for a record visited twice. An MFT walk visits each record
 // once, and a file with several hard links is one record holding several
 // $FILE_NAMEs, so it is delivered once. A journal walk reads each byte once,
-// and a $Secure walk visits each security ID once.
+// and a $Secure walk visits each security ID once. A $LogFile walk delivers
+// each record once, though the log keeps copies of its recent pages.
 type SkipReason string
 
 const (
@@ -64,15 +65,20 @@ const (
 	// journal, bytes that are not padding do not parse as a record, and err
 	// matches [ErrInvalidUSNRecord]. In $Secure, the $SDS entry $SII points at
 	// was read but does not hold that ID's descriptor, and err matches
-	// [ErrInvalidSecurityDescriptor].
+	// [ErrInvalidSecurityDescriptor]. In $LogFile, a page is not a record page,
+	// its records do not lie where their LSNs and its header say, or it holds an
+	// older round or was never written where the newest session wrote; err
+	// matches [ErrInvalidLogRecord].
 	SkipCorruptRecord SkipReason = "corrupt-record"
-	// SkipTruncatedRecord: a record starts, but the stream ends before it does.
+	// SkipTruncatedRecord: a record starts, but the stream ends before it does,
+	// or, in $LogFile, it runs on to a page that never received the rest of it.
 	// Only a stream walk reports it, since an MFT record has a fixed size. err
 	// matches io.ErrUnexpectedEOF.
 	SkipTruncatedRecord SkipReason = "truncated-record"
 	// SkipTornRecord: the record's update sequence check failed, which is how a
 	// write interrupted part way through a record looks. err matches
-	// [ErrUpdateSequence].
+	// [ErrUpdateSequence]. In $LogFile the check covers a page, and the stretch
+	// starts at it.
 	SkipTornRecord SkipReason = "torn-record"
 	// SkipPartialRecord: the record parsed, but part of it is lost. Its
 	// $ATTRIBUTE_LIST could not be resolved in full, so attributes held in its

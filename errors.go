@@ -265,6 +265,13 @@ var (
 	// ErrInvalidLogRecord indicates a malformed $LogFile page or record.
 	ErrInvalidLogRecord = errors.New("invalid or malformed log record")
 
+	// ErrInvalidLogRestartArea indicates that neither copy of $LogFile's restart
+	// area can be read, or that the one read describes a layout libntfs cannot
+	// check. Without it a record the walk could not deliver cannot be told from
+	// a page the log never wrote, so a walk given LogWalkConfig.StopOnReadError
+	// or OnSkip fails with it rather than guess. It wraps ErrInvalidLogRecord.
+	ErrInvalidLogRestartArea = fmt.Errorf("%w: $LogFile restart area is unusable", ErrInvalidLogRecord)
+
 	// ErrInvalidUpCase indicates an $UpCase table that is not the 128 KiB
 	// NTFS requires.
 	ErrInvalidUpCase = errors.New("invalid or malformed $UpCase table")

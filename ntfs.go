@@ -152,8 +152,11 @@
 // [Volume.EachLogRecordContext] variants; $J routinely runs to gigabytes, so on
 // a real volume these are the operations worth being able to cancel.
 // [Volume.EachUSNRecordWithConfig] takes a [USNWalkConfig], which refuses, or
-// reports with a [SkipReason], each stretch of $J that holds no record. The log
-// walk is best effort and has no such option yet.
+// reports with a [SkipReason], each stretch of $J that holds no record.
+// [Volume.EachLogRecordWithConfig] takes a [LogWalkConfig], which does the same
+// for each stretch of $LogFile that held a record the walk cannot deliver: it
+// follows the layout the log file service writes, so it tells a lost record
+// from the stale bytes every circular log holds.
 //
 // Security — [Volume.SecurityDescriptorByID] and [Volume.EachSecurityDescriptor]
 // read $Secure, judging $SDS against $SII, the index of every security ID in
