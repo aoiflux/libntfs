@@ -37,8 +37,8 @@ Implemented:
 
 Current limitations:
 
-- WOF-compacted (CompactOS) content: detected but not decoded
-  (ErrWOFCompressed)
+- WOF-compacted (CompactOS) files: decoded but never written; content held in a
+  WIM archive is not on the volume (ErrWOFCompressed)
 - Encrypted data: detected but not decoded (ErrEncryptedData)
 
 ## Architecture Snapshot
@@ -61,6 +61,7 @@ The implementation is organized in layers:
 - Reparse point parsing and encoding: reparse.go
 - LZNT1 decompression: compression.go
 - WOF (CompactOS) detection: wof.go
+- WOF decompression: wofread.go, xpress.go, lzx.go, huffman.go
 - Strict-mode checks: strict.go
 - Error model: errors.go
 

@@ -35,7 +35,8 @@
 param(
     [string]$OutputPath = (Join-Path $PSScriptRoot 'ntfs-corpus.img.gz'),
     [int]$SizeMB = 64,
-    [string]$VhdPath = (Join-Path $env:TEMP 'libntfs-corpus.vhdx')
+    [string]$VhdPath = (Join-Path $env:TEMP 'libntfs-corpus.vhdx'),
+    [string]$RawPath = (Join-Path $env:TEMP 'libntfs-corpus.img')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -97,6 +98,33 @@ try {
     # A compressed file: highly repetitive so NTFS actually compresses it.
     Set-Content -Path "$drive\compressed.txt" -Value ('A' * 200000) -NoNewline
     & compact.exe /C "$drive\compressed.txt" | Out-Null
+
+    # A WOF-compacted file in each format. The hashes are taken first, so they
+    # say what the content was and not what anything decoded it to. The mix of
+    # text, x86 calls and noise gives compressed and raw chunks, and the odd
+    # length a short last one.
+    $mix = [IO.MemoryStream]::new()
+    $random = [System.Random]::new(3)
+    $text = [Text.Encoding]::UTF8.GetBytes('libntfs reads what CompactOS wrote. ' * 40)
+    $noise = [byte[]]::new(40000)
+    1..12 | ForEach-Object {
+        1..20 | ForEach-Object { $mix.Write($text, 0, $text.Length) }
+        1..3000 | ForEach-Object {
+            $mix.WriteByte(0xE8)
+            $mix.Write([BitConverter]::GetBytes($random.Next(-40000, 40000)), 0, 4)
+        }
+        $random.NextBytes($noise)
+        $mix.Write($noise, 0, $noise.Length)
+    }
+    $mix.Write($text, 0, 777)
+    $wofHashes = foreach ($format in 'XPRESS4K', 'XPRESS8K', 'XPRESS16K', 'LZX') {
+        $name = "wof-$($format.ToLower()).bin"
+        [IO.File]::WriteAllBytes("$drive\$name", $mix.ToArray())
+        "$((Get-FileHash "$drive\$name" -Algorithm SHA256).Hash.ToLower())  $name"
+        & compact.exe /C /F "/EXE:$format" "$drive\$name" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "compact /EXE:$format failed" }
+    }
+    [IO.File]::WriteAllText("$drive\wof-sha256.txt", ($wofHashes -join "`n") + "`n")
 
     # An alternate data stream, the classic hiding place.
     Set-Content -Path "$drive\host.txt" -Value 'visible content' -NoNewline
@@ -168,12 +196,11 @@ try {
 
     # --- Copy the raw volume out ---------------------------------------------
 
-    $rawPath = Join-Path $env:TEMP 'libntfs-corpus.img'
-    Write-Host "Copying \\.\$drive to $rawPath"
+    Write-Host "Copying \\.\$drive to $RawPath"
 
     $source = [IO.File]::Open("\\.\$drive", 'Open', 'Read', 'ReadWrite')
     try {
-        $sink = [IO.File]::Create($rawPath)
+        $sink = [IO.File]::Create($RawPath)
         try {
             $source.CopyTo($sink, 1MB)
         } finally {
@@ -184,7 +211,7 @@ try {
     }
 
     Write-Host "Compressing to $OutputPath"
-    $in = [IO.File]::OpenRead($rawPath)
+    $in = [IO.File]::OpenRead($RawPath)
     try {
         $out = [IO.File]::Create($OutputPath)
         try {
@@ -201,7 +228,7 @@ try {
         $in.Dispose()
     }
 
-    Remove-Item $rawPath -Force
+    Remove-Item $RawPath -Force
 
     $size = (Get-Item $OutputPath).Length
     Write-Host "Wrote $OutputPath ($([math]::Round($size / 1KB, 1)) KB)"

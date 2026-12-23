@@ -37,7 +37,12 @@ const maxPathDepth = 64
 // orphanPath is the path reported for an entry whose parents could not be
 // followed.
 func orphanPath(entryNum uint64) string {
-	return OrphanDir + "/" + strconv.FormatUint(entryNum, 10)
+	return OrphanDir + "/" + recordName(entryNum)
+}
+
+// recordName stands in for the name of a record that has none.
+func recordName(entryNum uint64) string {
+	return strconv.FormatUint(entryNum, 10)
 }
 
 // PathFor reconstructs the absolute path of an MFT entry by following

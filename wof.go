@@ -6,11 +6,12 @@ import "fmt"
 // CompactOS and `compact /c /exe:...` applies.
 //
 // A compacted file keeps nothing in its unnamed $DATA stream: that stream is
-// sparse and reads as zeros. The content lives compressed in a named stream
+// sparse and holds only zeros. The content lives compressed in a named stream
 // called WofCompressedData, and an IO_REPARSE_TAG_WOF reparse point says which
 // algorithm compressed it. A reader that takes the unnamed stream for the
 // content therefore returns zeros of the right length and no error, which is
-// worse than failing.
+// worse than failing. [File.ReadAt] decodes the named stream instead; see
+// wofread.go.
 //
 // The layout here follows Eric Biggers' ntfs-3g-system-compression, the
 // reference implementation: WOF_EXTERNAL_INFO in the reparse data, then one

@@ -1,15 +1,16 @@
 package libntfs
 
 import (
+	"bytes"
 	"errors"
-	"strings"
 	"testing"
 )
 
 // A file compacted by the Windows Overlay Filter keeps nothing in its unnamed
 // $DATA stream: that stream is sparse, and the content lives compressed in the
 // WofCompressedData named stream. libntfs reported such a file as readable and
-// returned zeros of its full size up to v0.3.5 (NTFS-U1).
+// returned zeros of its full size up to v0.3.5 (NTFS-U1), and refused to read it
+// up to v0.4.0. Reading its content is covered in wofread_test.go.
 
 // buildWOFExternalInfo builds the reparse data of a WOF reparse point:
 // WOF_EXTERNAL_INFO, then the provider's own structure.
@@ -58,16 +59,16 @@ func buildSparseDataAttr(t testing.TB, attrID uint16, clusters uint64,
 }
 
 // wofFixture is a volume carrying one WOF-compacted file and one ordinary file,
-// so a test can check that the refusal is confined to the WOF file.
+// so a test can check that decoding is confined to the WOF file.
 type wofFixture struct {
 	vol *Volume
 
 	// wofEntry is the WOF-compacted file, plainEntry an ordinary one.
 	wofEntry, plainEntry uint64
 
-	// uncompressedSize is the WOF file's real content length, which its unnamed
-	// $DATA reports while holding nothing.
-	uncompressedSize uint64
+	// content is the WOF file's content, whose size its unnamed $DATA reports
+	// while holding none of it.
+	content []byte
 
 	// compressedData is the bytes placed in the WofCompressedData stream.
 	compressedData []byte
@@ -79,20 +80,22 @@ func newWOFFixture(t testing.TB, algorithm uint32) wofFixture {
 	t.Helper()
 
 	const (
-		clusterSize      = uint32(4096)
-		uncompressedSize = uint64(200000)
+		clusterSize   = uint32(4096)
+		streamCluster = 10
 	)
 
-	compressed := incompressible(int(clusterSize))
+	content := wofContentBytes(200000)
+	compressed := wofStream(WOFAlgorithm(algorithm), content)
+	streamClusters := len(compressed)/int(clusterSize) + 1
 
 	wofRecord := buildTestMFTRecord(t, testRecordOpts{
 		flags:     MFTFlagInUse,
 		name:      "compacted.bin",
 		namespace: NamespaceWin32,
 		extraAttrs: [][]byte{
-			buildSparseDataAttr(t, 2, 49, clusterSize, uncompressedSize),
-			buildNamedNonResidentDataAttr(t, 3, WOFCompressedDataStream, 8, 1,
-				clusterSize, uint64(len(compressed))),
+			buildSparseDataAttr(t, 2, 49, clusterSize, uint64(len(content))),
+			buildNamedNonResidentDataAttr(t, 3, WOFCompressedDataStream, streamCluster,
+				uint64(streamClusters), clusterSize, uint64(len(compressed))),
 			buildResidentAttr(AttrTypeReparsePoint, 4, buildReparseValue(ReparsePointWOF,
 				buildWOFExternalInfo(WOFCurrentVersion, WOFProviderFile,
 					WOFFileProviderCurrentVersion, algorithm))),
@@ -108,8 +111,10 @@ func newWOFFixture(t testing.TB, algorithm uint32) wofFixture {
 		},
 	})
 
-	image := buildTestNTFSImage(t, [][]byte{wofRecord, plainRecord})
-	copy(image[8*int(clusterSize):], compressed)
+	geometry := defaultTestGeometry
+	geometry.totalClusters = streamCluster + streamClusters
+	image := buildTestNTFSImageGeometry(t, geometry, map[uint64][]byte{1: wofRecord, 2: plainRecord})
+	copy(image[streamCluster*int(clusterSize):], compressed)
 
 	vol, err := Open(&mockReaderAt{data: image})
 	if err != nil {
@@ -118,11 +123,11 @@ func newWOFFixture(t testing.TB, algorithm uint32) wofFixture {
 	t.Cleanup(func() { vol.Close() })
 
 	return wofFixture{
-		vol:              vol,
-		wofEntry:         1,
-		plainEntry:       2,
-		uncompressedSize: uncompressedSize,
-		compressedData:   compressed,
+		vol:            vol,
+		wofEntry:       1,
+		plainEntry:     2,
+		content:        content,
+		compressedData: compressed,
 	}
 }
 
@@ -198,73 +203,8 @@ func TestParseWOFExternalInfo(t *testing.T) {
 	})
 }
 
-// TestWOFFileReportsUnreadable is the headline: a WOF file must not claim its
-// unnamed stream is readable, because reading it yields zeros.
-func TestWOFFileReportsUnreadable(t *testing.T) {
-	fixture := newWOFFixture(t, uint32(WOFXpress4K))
-
-	file, err := fixture.vol.Open(fixture.wofEntry)
-	if err != nil {
-		t.Fatalf("opening the WOF file failed: %v", err)
-	}
-
-	support := file.ReadSupport()
-	if support.Readable {
-		t.Error("ReadSupport reports the unnamed stream readable; reading it returns zeros")
-	}
-	if !support.WOFCompressed {
-		t.Error("ReadSupport does not report the file as WOF-compressed")
-	}
-	if !errors.Is(support.BlockingError, ErrWOFCompressed) {
-		t.Fatalf("BlockingError = %v, want one matching ErrWOFCompressed", support.BlockingError)
-	}
-	if !strings.Contains(support.BlockingError.Error(), "XPRESS4K") {
-		t.Errorf("BlockingError %q does not name the algorithm", support.BlockingError)
-	}
-
-	// The stream is still described accurately: sparse, non-resident, present.
-	if !support.HasData || !support.NonResident || !support.Sparse {
-		t.Errorf("ReadSupport = %+v, want a sparse non-resident stream", support)
-	}
-}
-
-// TestWOFFileReadReturnsError checks the read path rather than the advisory
-// verdict. ReadAt re-derives its own decision, so both have to refuse.
-func TestWOFFileReadReturnsError(t *testing.T) {
-	fixture := newWOFFixture(t, uint32(WOFLZX))
-
-	file, err := fixture.vol.Open(fixture.wofEntry)
-	if err != nil {
-		t.Fatalf("opening the WOF file failed: %v", err)
-	}
-
-	buf := make([]byte, 64)
-
-	n, err := file.ReadAt(buf, 0)
-	if !errors.Is(err, ErrWOFCompressed) {
-		t.Fatalf("ReadAt = (%d, %v), want an error matching ErrWOFCompressed", n, err)
-	}
-	if n != 0 {
-		t.Errorf("ReadAt reported %d bytes alongside the refusal", n)
-	}
-
-	if _, err := file.Read(buf); !errors.Is(err, ErrWOFCompressed) {
-		t.Errorf("Read = %v, want an error matching ErrWOFCompressed", err)
-	}
-	if _, err := file.ReadAll(); !errors.Is(err, ErrWOFCompressed) {
-		t.Errorf("ReadAll = %v, want an error matching ErrWOFCompressed", err)
-	}
-
-	// Reading in the middle of the stream must refuse too, not fall through to
-	// a sparse read of zeros.
-	if _, err := file.ReadAt(buf, int64(fixture.uncompressedSize/2)); !errors.Is(err, ErrWOFCompressed) {
-		t.Errorf("ReadAt mid-stream = %v, want an error matching ErrWOFCompressed", err)
-	}
-}
-
-// TestWOFFileStillListed checks that refusing the content does not hide the
-// file: its name, size and times stay available, which is what a forensic
-// caller needs in order to report it as unavailable.
+// TestWOFFileStillListed checks what surrounds the content: the file's name,
+// its uncompressed size, its reparse point and both of its streams.
 func TestWOFFileStillListed(t *testing.T) {
 	fixture := newWOFFixture(t, uint32(WOFXpress16K))
 
@@ -276,8 +216,8 @@ func TestWOFFileStillListed(t *testing.T) {
 	if got := file.Name(); got != "compacted.bin" {
 		t.Errorf("Name = %q, want %q", got, "compacted.bin")
 	}
-	if got := file.Size(); uint64(got) != fixture.uncompressedSize {
-		t.Errorf("Size = %d, want the uncompressed size %d", got, fixture.uncompressedSize)
+	if got := file.Size(); int(got) != len(fixture.content) {
+		t.Errorf("Size = %d, want the uncompressed size %d", got, len(fixture.content))
 	}
 	if file.IsDirectory() {
 		t.Error("the WOF file reports as a directory")
@@ -294,18 +234,16 @@ func TestWOFFileStillListed(t *testing.T) {
 		t.Errorf("tag named %q, want WOF", reparse.TagName())
 	}
 
-	// Both streams are still described, with their sizes, which is what lets a
-	// caller record the content as unavailable rather than lose the file.
 	streams := file.Streams()
 	if len(streams) != 2 {
 		t.Fatalf("the WOF file reports %d streams, want 2", len(streams))
 	}
-	if streams[0].Name != "" || streams[0].Size != fixture.uncompressedSize {
+	if streams[0].Name != "" || streams[0].Size != uint64(len(fixture.content)) {
 		t.Errorf("the unnamed stream is %q of %d bytes, want the unnamed one of %d",
-			streams[0].Name, streams[0].Size, fixture.uncompressedSize)
+			streams[0].Name, streams[0].Size, len(fixture.content))
 	}
-	if streams[0].Support.Readable || !streams[0].Support.WOFCompressed {
-		t.Errorf("the unnamed stream is listed as %+v, want unreadable and WOF-compressed",
+	if !streams[0].Support.Readable || !streams[0].Support.WOFCompressed {
+		t.Errorf("the unnamed stream is listed as %+v, want readable and WOF-compressed",
 			streams[0].Support)
 	}
 	if streams[1].Name != WOFCompressedDataStream || !streams[1].Support.Readable {
@@ -314,9 +252,8 @@ func TestWOFFileStillListed(t *testing.T) {
 	}
 }
 
-// TestWOFCompressedDataStreamStaysReadable is the escape hatch, and the reason
-// the refusal is confined to the unnamed stream: a caller that wants to decode
-// the content itself still needs the compressed bytes.
+// TestWOFCompressedDataStreamStaysReadable checks that decoding is confined to
+// the unnamed stream: the named one still gives the compressed bytes.
 func TestWOFCompressedDataStreamStaysReadable(t *testing.T) {
 	fixture := newWOFFixture(t, uint32(WOFXpress4K))
 
@@ -350,13 +287,13 @@ func TestWOFCompressedDataStreamStaysReadable(t *testing.T) {
 	}
 
 	// The unnamed stream reached through OpenStream("") is the content stream,
-	// so it must refuse exactly as the file itself does.
+	// so it reads exactly as the file itself does.
 	unnamed, err := file.OpenStream("")
 	if err != nil {
 		t.Fatalf("OpenStream(\"\") failed: %v", err)
 	}
-	if _, err := unnamed.ReadAt(make([]byte, 8), 0); !errors.Is(err, ErrWOFCompressed) {
-		t.Errorf("the unnamed stream read = %v, want an error matching ErrWOFCompressed", err)
+	if got, err := unnamed.ReadAll(); err != nil || !bytes.Equal(got, fixture.content) {
+		t.Errorf("the unnamed stream read = %d bytes, %v; want the content", len(got), err)
 	}
 }
 
@@ -379,8 +316,8 @@ func TestWOFStreamsAgreeWithReadSupport(t *testing.T) {
 	if streams[0].Name != "" {
 		t.Fatalf("the first stream is %q, want the unnamed one first", streams[0].Name)
 	}
-	if streams[0].Support.Readable {
-		t.Error("the unnamed stream is listed readable; reading it returns zeros")
+	if !streams[0].Support.Readable {
+		t.Errorf("the unnamed stream is listed unreadable: %v", streams[0].Support.BlockingError)
 	}
 	if !streams[0].Support.WOFCompressed {
 		t.Error("the unnamed stream is not listed as WOF-compressed")

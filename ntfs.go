@@ -219,9 +219,9 @@
 // # What this library does not do
 //
 // Encrypted file content is detected, not decrypted: a read returns
-// [ErrEncryptedData]. Windows Overlay Filter (CompactOS) content is detected,
-// not decoded: a read of the unnamed stream returns [ErrWOFCompressed], and
-// the compressed bytes stay readable through the WofCompressedData stream.
+// [ErrEncryptedData]. Windows Overlay Filter (CompactOS) content is decoded, but
+// never written, and content that filter keeps in a WIM archive is not on the
+// volume: a read of such a file returns [ErrWOFCompressed].
 // The transaction log is read, not replayed — records are
 // decoded and handed over, but reconstructing file content from redo data and
 // undoing to a consistent state are out of scope. Nothing here mounts, repairs,
@@ -261,7 +261,7 @@ package libntfs
 // It is maintained by hand and is only as accurate as the last person to bump
 // it; nothing here can check it against the git tag. It is recorded on
 // [NTFSReport] so a document can say what produced it.
-const Version = "v0.4.0"
+const Version = "v0.5.0"
 
 // ReportSchemaVersion is the schema [NTFSReport] documents are written against,
 // and the value of their SchemaVersion field.

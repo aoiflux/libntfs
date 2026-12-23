@@ -76,6 +76,12 @@ type FileFragment struct {
 // allocation only, and FileOffset is a running total of allocated bytes rather
 // than a position in the decompressed stream. Gate on IsCompressed before
 // treating fragment offsets as stream offsets.
+//
+// A file compacted by the Windows Overlay Filter ([FileReadSupport].WOFCompressed)
+// is another. The fragments still map its unnamed stream, which is a hole, while
+// reads return content decoded from other clusters: those of its
+// WofCompressedData stream, whose own handle from OpenStream maps them. To learn
+// whether a region of the image holds part of such a file, check those.
 func (f *File) Fragments() ([]FileFragment, error) {
 	if f.volume.IsClosed() {
 		return nil, ErrVolumeClosed

@@ -31,6 +31,9 @@ type File struct {
 	// readable. See content.go.
 	content *contentState
 
+	// wofChunk is the last chunk of a WOF file a read used part of.
+	wofChunk wofChunkCache
+
 	readMu  sync.Mutex
 	readPos int64
 }
@@ -49,9 +52,10 @@ type FileReadSupport struct {
 	Encrypted   bool `json:"encrypted"`
 
 	// WOFCompressed marks the unnamed $DATA stream of a file compacted by the
-	// Windows Overlay Filter. That stream holds none of the file's content: the
-	// content is compressed in the WofCompressedData stream, so the stream this
-	// describes is not the file's content and reading it would yield zeros.
+	// Windows Overlay Filter. That stream's clusters hold none of the file's
+	// content, which is compressed in the WofCompressedData stream. Reading the
+	// file decodes it from there, so Readable is true unless BlockingError says
+	// why it cannot be, and the other flags describe the unnamed stream itself.
 	WOFCompressed bool `json:"wof_compressed"`
 
 	// ContentElsewhere marks the unnamed $DATA stream of a file whose content
@@ -497,6 +501,18 @@ func (v *Volume) getMFTParentCandidates(parentEntryNum uint64, parentEntry *MFTE
 // nothing saying it had one, such as $UsnJrnl's, reads its first named stream
 // instead; use OpenStream to read such a file's streams by name. See
 // ErrDataStreamLost for a record that did have one.
+//
+// A live record with no usable name opens too: Windows keeps records 12 to 15 in
+// use with none. [File.Name] is then the record number in decimal, as in the path
+// [Volume.WalkFiles] gives it under [OrphanDir], and [File.GetFileName] still
+// returns why there is no name. Under Options.Strict a $FILE_NAME that is there
+// but does not parse is refused with a [*StrictError] (check "file-name").
+//
+// An extension record holds part of another file. One with no usable name is
+// refused with [ErrExtensionRecord]; one with a name opens, though it may lack
+// that file's streams or the reparse point saying where its content is, so a
+// caller opening every record of a walk should pass over each whose
+// BaseRecordRef is not 0.
 func (v *Volume) Open(entryNum uint64) (*File, error) {
 	if v.IsClosed() {
 		return nil, ErrVolumeClosed
@@ -522,15 +538,9 @@ func (v *Volume) Open(entryNum uint64) (*File, error) {
 		}
 	}
 
-	// Get file name
-	fn, err := entry.GetFileName()
+	name, err := v.openName(entryNum, entry)
 	if err != nil {
-		// Fall back to well-known name if available
-		if name, ok := GetWellKnownMFTEntryName(entryNum); ok {
-			fn = &FileName{Name: name}
-		} else {
-			return nil, fmt.Errorf("failed to get file name: %w", err)
-		}
+		return nil, err
 	}
 
 	// Find primary $DATA attribute.
@@ -547,7 +557,7 @@ func (v *Volume) Open(entryNum uint64) (*File, error) {
 		volume:   v,
 		entry:    entry,
 		entryNum: entryNum,
-		name:     fn.Name,
+		name:     name,
 		isDir:    entry.IsDirectory(),
 		dataAttr: dataAttr,
 		content:  contentForStream(content, dataAttr),
@@ -565,6 +575,25 @@ func (v *Volume) Open(entryNum uint64) (*File, error) {
 	}
 
 	return file, nil
+}
+
+// openName is the name [Volume.Open] gives record entryNum, or why it refuses a
+// record nothing names.
+func (v *Volume) openName(entryNum uint64, entry *MFTEntry) (string, error) {
+	if fn, err := entry.GetFileName(); err == nil && fn.Name != "" {
+		return fn.Name, nil
+	}
+	if name, ok := GetWellKnownMFTEntryName(entryNum); ok {
+		return name, nil
+	}
+	if entry.BaseRecordRef != 0 {
+		return "", wrapMFTError(entryNum, "open", fmt.Errorf("%w: it belongs to record %d",
+			ErrExtensionRecord, FileReferenceEntry(entry.BaseRecordRef)))
+	}
+	if err := fileNameError(entry); err != nil && v.strict {
+		return "", &StrictError{Record: entryNum, VCN: -1, Check: "file-name", Err: err}
+	}
+	return recordName(entryNum), nil
 }
 
 // OpenPath opens a file or directory by its path (e.g., "/Windows/System32/ntdll.dll").
@@ -727,8 +756,9 @@ func (f *File) IsSparse() bool {
 // whether it is resident, sparse, compressed or encrypted. Two verdicts need
 // the volume and are decided here instead: a compression unit this volume
 // cannot decode (or, under Options.Strict, one other than
-// StandardCompressionUnit), and Windows Overlay Filter compression, which is
-// recorded in a reparse point rather than on the $DATA attribute.
+// StandardCompressionUnit), and whether the content of a file compacted by the
+// Windows Overlay Filter, which a reparse point records rather than the $DATA
+// attribute, can be decoded.
 func (f *File) ReadSupport() FileReadSupport {
 	support := FileReadSupport{
 		HasData:  f.dataAttr != nil,
@@ -766,6 +796,10 @@ func (f *File) Read(p []byte) (int, error) {
 
 // ReadAt reads len(p) bytes from the file starting at offset.
 //
+// A file compressed by NTFS or by the Windows Overlay Filter reads as its
+// content. Damage in the compressed data ends the read with an error, after the
+// bytes before it: [ErrInvalidWOFStream] in the overlay filter's.
+//
 // It returns io.EOF only at the file's end. A stream whose runs end before the
 // size it declares cannot be read past them, and a read reaching there fails
 // with an error matching [ErrStreamUnaddressable] after the bytes before it;
@@ -783,8 +817,9 @@ func (f *File) ReadAt(p []byte, offset int64) (int, error) {
 		return 0, ErrInvalidOffset
 	}
 
-	// A WOF-compacted, deduplicated or placeholder file's unnamed $DATA lacks
-	// some or all of its content, and a lost one holds none, so everything
+	// A deduplicated or placeholder file's unnamed $DATA lacks some or all of
+	// its content, as does that of a WOF-compacted file that cannot be decoded,
+	// and a lost one holds none, so everything
 	// below would read zeros, or nothing, and report them as content. This is
 	// checked before it all: before the end of the file, since a lost stream's
 	// size is only what a $FILE_NAME gives, often 0, and before the resident
@@ -807,6 +842,15 @@ func (f *File) ReadAt(p []byte, offset int64) (int, error) {
 	if f.dataAttr == nil {
 		// Nothing says a file with no $DATA had any: it is empty.
 		return 0, io.EOF
+	}
+
+	if source := f.content.wofSource(); source != nil {
+		want := int(min(int64(len(p)), int64(f.size)-offset))
+		n, err := f.readWOF(source, p[:want], offset)
+		if err == nil && n < len(p) {
+			err = io.EOF
+		}
+		return n, err
 	}
 
 	// Handle resident data

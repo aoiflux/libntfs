@@ -55,6 +55,7 @@ type Volume struct {
 	// 48% of all lock delay in GetMFTEntry doing exactly that. Reading it
 	// atomically lets a saturated cache skip the write lock entirely.
 	mftCacheFull         atomic.Bool
+	writes               atomic.Uint64                      // Counts writes, so what was read before one can be told
 	bufferPool           *sync.Pool                         // Pool for reusable buffers
 	mftParentMap         map[uint64]map[uint16][]IndexEntry // parent MFT -> parent sequence -> child entries
 	mftParentMapMu       sync.RWMutex                       // Protects mftParentMap state

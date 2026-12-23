@@ -120,13 +120,26 @@ go build
    - Walks are not configured by `Options.Strict`; they take
      `WalkConfig.StopOnReadError` per call
 
-10. **Compression** (`compression.go`, `wof.go`)
+10. **Compression** (`compression.go`, `wof.go`, `wofread.go`, `huffman.go`,
+   `xpress.go`, `lzx.go`)
    - LZNT1 decoding per compression unit; the unit field is a log2 shift,
      bounded before it is taken
    - `compressionUnitError` is the one verdict `ReadAt`, `ReadSupport` and
      `Streams` share
-   - WOF (CompactOS) is detected from the reparse point and blocks the unnamed
-     stream only; `WofCompressedData` stays readable
+   - WOF (CompactOS) is detected from the reparse point. `readWOF` decodes the
+     chunks a read needs from `WofCompressedData`, which stays readable itself
+   - `newWOFSource` checks, without a read, that a declared size's offset table
+     could fit in the stream; nothing may be allocated from that size before it
+   - XPRESS follows [MS-XCA] and LZX follows [MS-PATCH] as WIM archives use it,
+     with x86 call translation always on. Both were written from the format's
+     description: wimlib and ntfs-3g-system-compression are copyleft, so their
+     code must not be copied or translated here
+   - A chunk decodes to exactly its content's length or fails with
+     `ErrInvalidWOFStream`; disk errors keep their own type
+   - A WOF file that reads still takes no write: `WriteAt` asks `writeError`,
+     not `blockingError`
+   - A `File` keeps the last chunk a read used part of, which any write to the
+     volume (`Volume.writes`) invalidates
    - `resolveContent` (`content.go`) is the one verdict on where a file's
      content is: an unnamed stream lost from the record (`dataStreamLost`),
      WOF, dedup, HSM, SIS, container-layer and placeholder reparse points, the

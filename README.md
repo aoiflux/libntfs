@@ -152,8 +152,8 @@ Implemented:
   holds
 - LZNT1-compressed stream decoding, with the compression unit read as the log2
   shift NTFS stores
-- Windows Overlay Filter (CompactOS) detection: the unnamed stream of a
-  compacted file is reported unreadable rather than read as zeros
+- Windows Overlay Filter (CompactOS) decompression: a compacted file reads as
+  its content, in all four formats (XPRESS4K, XPRESS8K, XPRESS16K and LZX)
 - Path reconstruction from an MFT record, including for deleted and orphaned
   entries, and a whole-volume walk that carries paths and parent references
 - Resident and non-resident attribute parsing
@@ -195,9 +195,8 @@ Implemented:
 Current limitations:
 
 - Encrypted file data: detection only (returns ErrEncryptedData)
-- WOF-compacted file content: detection only. Reading the unnamed stream returns
-  ErrWOFCompressed; the compressed bytes are readable through the
-  WofCompressedData stream, but not decoded
+- WOF-compacted files are read, never written. One whose content is in a WIM
+  archive is not on the volume, and reading it returns ErrWOFCompressed
 - Content held outside the file's own stream (deduplication, HSM, Single
   Instance Storage, container layers, and placeholders not yet fetched):
   detection only. Reading the unnamed stream returns ErrContentElsewhere
@@ -236,7 +235,8 @@ Volume-level:
 - Open(reader io.ReaderAt) (*Volume, error)
 - (*Volume).IsReadOnly() bool
 - (*Volume).IsWritable() bool
-- (*Volume).Open(entryNum uint64) (*File, error)
+- (*Volume).Open(entryNum uint64) (*File, error), by record number, also for a
+  live record with no name
 - (*Volume).OpenPath(filePath string) (*File, error)
 - (*Volume).GetRootDirectory() (*File, error)
 - (*Volume).IsStrict() bool
@@ -505,7 +505,22 @@ whether it is resident, sparse, compressed, encrypted, WOF-compacted, or not
 where the content is, before calling `Read`, `ReadAt`, or `ReadAll`. `Readable`
 is false, with the error a read would return in `BlockingError`, for an
 encrypted stream, a compressed one whose compression unit cannot be decoded,
-and the unnamed stream of a file whose content is not all in it.
+and the unnamed stream of a file whose content is not all in it and cannot be
+read from where it is.
+
+A file compacted by the Windows Overlay Filter, which Windows calls CompactOS
+and `compact /exe` applies, reads as its content. Its unnamed stream holds none
+of it: `ReadAt` decodes the chunks it needs from the `WofCompressedData` stream.
+`Readable` and `WOFCompressed` are then both true, and three things follow from
+the second:
+
+- `Fragments` maps the unnamed stream, which is a hole. The clusters holding the
+  content are those of `OpenStream("WofCompressedData")`.
+- `OpenStream("WofCompressedData")` still reads the compressed bytes.
+- `WriteAt` is refused with `ErrWriteUnsupported`.
+
+A damaged chunk ends the read with `ErrInvalidWOFStream`, after the bytes before
+it. A sector that will not read gives the disk's own error instead.
 
 A file's content is not all in its unnamed stream when a reparse point, or
 Windows' own file attributes, put it elsewhere. The stream then holds zeros, or
@@ -514,7 +529,8 @@ as the content:
 
 | File | Unnamed stream refused | Error |
 |---|---|---|
-| WOF-compacted (CompactOS) | Always; the content is compressed in `WofCompressedData` | `ErrWOFCompressed`, and `WOFCompressed` is true |
+| WOF-compacted (CompactOS) | When its content is in a WIM archive, its reparse point names a format or version libntfs does not know, or either of its streams is missing | `ErrWOFCompressed`, and `WOFCompressed` is true |
+| WOF-compacted, damaged | When the size it declares could not fit in its compressed stream | `ErrInvalidWOFStream`, which matches `ErrWOFCompressed` |
 | Deduplicated, HSM, HSM2 or Single Instance Storage | Always; the content is in another store | `ErrContentElsewhere`, and `ContentElsewhere` is true |
 | Container layer (WCI) placeholder | Always; the content is in a layer below | `ErrContentElsewhere` |
 | Cloud files (any provider), ProjFS, Azure File Sync or Windows 8.1 OneDrive placeholder | When its stream has a hole inside its size, where content not yet fetched belongs | `ErrContentElsewhere` |
@@ -1435,6 +1451,14 @@ read. `MFTDataRunsError` matches `ErrInvalidMFTRuns`. When the `$MFT` run list
 maps less than the `$MFT` declares, it also matches `*MFTRunCoverageError`,
 whose `Addressable` and `Declared` bound the records no read reaches.
 
+`Volume.Open` opens a live record that nothing names, as Windows leaves records
+12 to 15, under its record number, the last part of the path `WalkFiles` gives
+it. `File.GetFileName` still returns `ErrAttributeNotFound`, so the stand-in can
+be told from a name. It refuses an extension record with no usable name with
+`ErrExtensionRecord`. An extension record that has a name does open, but holds
+only part of a file, so pass over any record whose `BaseRecordRef` is not 0 when
+opening every record of a walk.
+
 A record that parses but is not whole says so too. `AttributeListError`
 matches `ErrIncompleteAttributeList`, and also `ErrForeignExtensionRecord` when
 an extension record its list names belongs to another file.
@@ -1466,12 +1490,14 @@ with the same errors a read would give; `Volume.WriteAt`, like `Volume.ReadAt`,
 works on the raw volume on purpose.
 
 A read does not take a stream for the file's content when it is not.
-`ErrWOFCompressed` and `ErrContentElsewhere` mark a file whose content is
-elsewhere, and a file whose `$REPARSE_POINT` cannot be read fails with that
-read's error, since its reparse point may have been one that moves the
-content. `ErrDataStreamLost` marks a file whose record has lost its unnamed
-stream, which would otherwise read as empty or as an alternate stream. Bytes
-past the valid data length read as zero rather than as what is on the disk.
+`ErrContentElsewhere` marks a file whose content is elsewhere, and
+`ErrWOFCompressed` a WOF-compacted one whose content cannot be had from the
+volume. `ErrInvalidWOFStream`, which wraps it, marks one whose compressed data
+is damaged. A file whose `$REPARSE_POINT` cannot be read fails with that read's
+error, since its reparse point may have been one that moves the content.
+`ErrDataStreamLost` marks a file whose record has lost its unnamed stream, which
+would otherwise read as empty or as an alternate stream. Bytes past the valid
+data length read as zero rather than as what is on the disk.
 
 A stream walk that loses part of its stream returns a `*StreamError` with the
 stream, the byte offset and length of what was lost, and a `SkipReason`. A
@@ -1559,7 +1585,7 @@ go test -run '^$' -fuzz FuzzParseReparsePoint -fuzztime 60s
 go test -run '^$' -fuzz FuzzParseDataRuns -fuzztime 60s
 ```
 
-Twenty-seven targets cover every parser fed image bytes; `go test -list 'Fuzz.*' .`
+Thirty-six targets cover every parser fed image bytes; `go test -list 'Fuzz.*' .`
 lists them. CI replays every seed and every committed crasher under
 `testdata/fuzz` as ordinary subtests on each push, on Linux, Windows and macOS.
 The Fuzz workflow (`.github/workflows/fuzz.yml`) fuzzes every target, 10 minutes
@@ -1618,6 +1644,12 @@ fsagen --manifest scene.yaml --image scene.img --image-fs ntfs --partition none
 LIBNTFS_TEST_IMAGE=scene.img go test -run TestCorpus ./...
 ```
 
+A volume with WOF-compacted files checks their decoding too:
+`TestCorpusReadsWOFFiles` reads them whole, up to 4 GiB of content, and
+`TestCorpusWOFHashes` compares those listed in a `wof-sha256.txt` in the volume's
+root, which `make_corpus.ps1` writes before Windows compresses them. On Windows,
+the XPRESS decoder is also compared with the one in ntdll.
+
 fsagen writes NTFS as mkntfs does, so this checks libntfs against a known
 answer, not against what Windows writes.
 
@@ -1630,7 +1662,7 @@ including WSL metadata — generate the small purpose-built volume instead, from
 ```
 
 The script creates a VHD, formats it NTFS, writes the fixtures — fragmented,
-sparse, compressed, and resident files, an alternate data stream, a symlink, a
+sparse, compressed, WOF-compacted, and resident files, an alternate data stream, a symlink, a
 junction, a deleted entry, and WSL metadata if a distribution is installed —
 and copies the raw volume out to `testdata/ntfs-corpus.img.gz`. On Linux,
 `mkntfs` produces an equivalent image without elevation, but that is ntfs-3g

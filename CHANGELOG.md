@@ -2,6 +2,61 @@
 
 All notable changes to libntfs are recorded here. Versions follow the git tags.
 
+## v0.5.0
+
+A file compacted by the Windows Overlay Filter (CompactOS, `compact /exe`) now
+reads as its content instead of being refused, and `Volume.Open` opens every
+live file `WalkFiles` delivers, including the ones nothing names.
+
+### Changed
+
+- **`Read`, `ReadAt` and `ReadAll` return the content of a WOF-compacted file**,
+  in all four formats, where they failed with `ErrWOFCompressed`. `ReadSupport`,
+  `Streams` and reports give `Readable` true for its unnamed stream and keep
+  `WOFCompressed` true, so a report of a volume with such files changes. A
+  caller that took `ErrWOFCompressed` for "a WOF file" should test
+  `WOFCompressed`. `ErrWOFCompressed` now means the content cannot be had: it is
+  in a WIM archive, the reparse point names an unknown version or format, or one
+  of the file's two streams is missing.
+- `Fragments` still maps a WOF file's unnamed stream, which is a hole. **A caller
+  that checks where a file's content lies must check the fragments of
+  `OpenStream("WofCompressedData")` for one.**
+- `Volume.Open` opens a live record with no usable `$FILE_NAME`, where it
+  failed. Windows keeps records 12 to 15 in use with none. `Name` is the record
+  number in decimal, as in the record's `WalkFiles` path, and `GetFileName` still
+  returns its error. A `$FILE_NAME` with an empty name counts as none; `Name`
+  was empty for it.
+- Under `Options.Strict`, `Volume.Open` refuses a record whose only
+  `$FILE_NAME`s do not parse with a `*StrictError` (check `file-name`).
+- An extension record with no usable name is still refused, now with
+  `ErrExtensionRecord`. One with a name opens as before.
+- A WOF file whose record has lost its unnamed stream fails with an error
+  matching both `ErrDataStreamLost` and `ErrWOFCompressed`.
+
+### Added
+
+- `ErrInvalidWOFStream`, which wraps `ErrWOFCompressed`: the compressed stream is
+  damaged. A read returns the bytes before the bad chunk with it, never zeros or
+  a short file. A disk error keeps its own type.
+- `ErrExtensionRecord`.
+
+### Documented
+
+- `WriteAt` still refuses a WOF-compacted file, with `ErrWriteUnsupported`.
+
+### Tests
+
+- LZX was checked against the SHA-1 Windows recorded for 11,968 files in two
+  `Winre.wim` archives, and against 168 WOF files Windows wrote; XPRESS against
+  ntdll's own codec, in both directions, and on WOF files Windows wrote.
+- A file Windows compacted in each of the four formats, and one of 4,311,744,517
+  bytes with 8-byte chunk offsets, match the SHA-256 each had before. The exact
+  4 GiB point where offsets widen is checked on synthetic volumes only.
+- Fuzz targets for both decoders, the offset table and whole WOF files.
+- `TestCorpusOpensEveryLiveRecord`, `TestCorpusReadsWOFFiles` and
+  `TestCorpusWOFHashes` check a real volume. `make_corpus.ps1` writes a file in
+  each WOF format, and takes `-RawPath` for its temporary copy of the volume.
+
 ## v0.4.0
 
 MFT walks can now promise not to lose part of a volume without saying so, and a

@@ -100,6 +100,8 @@ func (v *Volume) WriteAt(p []byte, offset int64) (int, error) {
 // centre that window in the wrong space — a read-modify-write that writes back
 // bytes it never read.
 func (v *Volume) writeAtVolume(p []byte, offset int64) (int, error) {
+	defer v.writes.Add(1) // After the bytes land, so a read of the old ones is known to be
+
 	if err := v.checkWritable(); err != nil {
 		return 0, err
 	}
@@ -273,8 +275,9 @@ func (f *File) Write(p []byte) (int, error) {
 // Current write support is intentionally narrow to avoid unsafe NTFS metadata edits:
 //   - Requires a writable volume; a read-only one returns [ErrReadOnlyMode]
 //   - Refuses sparse, compressed, and encrypted streams
-//   - Refuses the unnamed stream of a file whose content is not in it, as
-//     [File.ReadSupport] reports one, with an error that also matches why
+//   - Refuses the unnamed stream of a file whose content is not in it, with an
+//     error that also matches why. That includes a WOF-compacted file, though
+//     its content reads
 //   - Does not extend file size, and refuses a write past the valid data length
 //     (InitializedSize), since Windows reads the bytes there as zero
 //   - Writes nothing when a run it would write through is refused; see
@@ -305,7 +308,7 @@ func (f *File) WriteAt(p []byte, offset int64) (int, error) {
 	// A stream that is not the file's content takes no write: the bytes
 	// would land where nothing reads them as the content. A file whose stream
 	// is lost has nowhere to put them, and is told why.
-	if err := f.content.blockingError(); err != nil {
+	if err := f.content.writeError(); err != nil {
 		return 0, fmt.Errorf("%w: %w", ErrWriteUnsupported, err)
 	}
 

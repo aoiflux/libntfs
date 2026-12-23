@@ -50,6 +50,12 @@ var (
 	// whose record says so is damaged.
 	ErrForeignExtensionRecord = errors.New("extension record belongs to another file")
 
+	// ErrExtensionRecord indicates [Volume.Open] was given an extension record
+	// that names no file: a record holding attributes that did not fit in
+	// another file's base record, which its BaseRecordRef names. Open the base
+	// record instead.
+	ErrExtensionRecord = errors.New("record is an extension of another file's record")
+
 	// ErrInvalidStandardInformation indicates a $STANDARD_INFORMATION that
 	// cannot be read: it is non-resident, which NTFS never writes, or too short
 	// to hold the timestamps and file attributes. A walk given
@@ -153,15 +159,27 @@ var (
 
 	// ErrWOFCompressed indicates a file compacted by the Windows Overlay
 	// Filter, which Windows calls CompactOS, whose content libntfs cannot
-	// produce from this volume.
+	// produce from this volume: it is in a WIM archive, the reparse point names
+	// a version or format libntfs does not know, or one of its two streams is
+	// missing. A file that lacks none of these reads as its content.
 	//
-	// The unnamed $DATA stream of such a file holds none of its content; the
-	// content is compressed in the WofCompressedData named stream, which
-	// [File.OpenStream] still reaches. Reading the unnamed stream returns this
-	// rather than the zeros or stub that stream really contains, and
-	// [File.ReadSupport] reports Readable false with this as its
-	// BlockingError.
+	// The unnamed $DATA stream of such a file holds none of its content.
+	// Reading it returns this rather than the zeros or stub that stream really
+	// contains, and [File.ReadSupport] reports Readable false with this as its
+	// BlockingError. Writing to any WOF-compacted file returns it with
+	// [ErrWriteUnsupported].
 	ErrWOFCompressed = errors.New("WOF-compressed content is not in the unnamed $DATA stream")
+
+	// ErrInvalidWOFStream indicates a WOF-compacted file whose
+	// WofCompressedData stream is damaged: its offset table is impossible, or a
+	// chunk does not decode to exactly the content it should hold. A read
+	// returns the bytes before the bad chunk with it, never zeros or a short
+	// file in their place. A stream the disk could not deliver fails with the
+	// disk's own error instead.
+	//
+	// It wraps ErrWOFCompressed, so a caller already matching that keeps
+	// matching.
+	ErrInvalidWOFStream = fmt.Errorf("%w: damaged WofCompressedData stream", ErrWOFCompressed)
 
 	// ErrContentElsewhere indicates a file whose unnamed $DATA stream does not
 	// hold all of its content, because a reparse point or Windows' own file

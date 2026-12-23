@@ -49,8 +49,8 @@ func (f *File) Streams() []StreamInfo {
 // content says where the entry's content lives when its unnamed stream does
 // not hold it, and is nil when it does. It is passed in rather than resolved
 // here so that this and [File.ReadSupport] cannot disagree about whether a
-// stream holds content: the unnamed stream of a compacted, deduplicated or
-// placeholder file is listed unreadable in both. A compressed stream is judged
+// stream's content can be read: that of a deduplicated or placeholder file is
+// listed unreadable in both. A compressed stream is judged
 // by the same compressionUnitError as a read.
 func (v *Volume) streamsFromEntry(entryNum uint64, e *MFTEntry, content *contentState) []StreamInfo {
 	if e == nil {
@@ -128,13 +128,18 @@ func (f *File) OpenStream(name string) (*File, error) {
 		}, nil
 	}
 
-	attr := f.findStreamAttribute(name)
+	attr := f.entry.namedDataAttribute(name)
 	if attr == nil {
 		return nil, fmt.Errorf("%w: $DATA stream %q on entry %d",
 			ErrAttributeNotFound, name, f.entryNum)
 	}
 
-	stream := &File{
+	return f.namedStream(attr), nil
+}
+
+// namedStream returns a handle reading attr, one of f's named $DATA streams.
+func (f *File) namedStream(attr *Attribute) *File {
+	return &File{
 		volume:   f.volume,
 		entry:    f.entry,
 		entryNum: f.entryNum,
@@ -145,16 +150,9 @@ func (f *File) OpenStream(name string) (*File, error) {
 		dataAttr: attr,
 		// content is deliberately left nil. A named stream is not what a
 		// reparse point redirects: WofCompressedData holds the compressed
-		// bytes, and a caller decoding them itself has to be able to read it.
+		// bytes, which decoding the content reads through such a handle.
+		size: attributeSize(attr),
 	}
-
-	if attr.Resident != nil {
-		stream.size = uint64(len(attr.Resident.Value))
-	} else if attr.NonResident != nil {
-		stream.size = attr.NonResident.RealSize
-	}
-
-	return stream, nil
 }
 
 // readStreamChunks reads f from offset up to size, len(chunk) bytes at a time,
@@ -238,12 +236,12 @@ func readStreamChunks(ctx context.Context, f *File, name string, offset, size in
 	return nil
 }
 
-// findStreamAttribute returns the named $DATA attribute, preferring an exact
+// namedDataAttribute returns the named $DATA attribute, preferring an exact
 // match before falling back to a case-insensitive one.
-func (f *File) findStreamAttribute(name string) *Attribute {
+func (e *MFTEntry) namedDataAttribute(name string) *Attribute {
 	var fallback *Attribute
 
-	for _, attr := range f.entry.DataStreams() {
+	for _, attr := range e.DataStreams() {
 		attrName := attributeName(attr)
 		if attrName == name {
 			return attr

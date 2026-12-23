@@ -30,7 +30,7 @@ const (
 type contentKind int
 
 const (
-	// contentWOF: the file is WOF-compacted.
+	// contentWOF: the file is WOF-compacted. It alone can still be read.
 	contentWOF contentKind = iota + 1
 	// contentElsewhere: the content is held outside the stream.
 	contentElsewhere
@@ -51,16 +51,36 @@ const (
 // an attribute lookup on the hot path of every read on the volume.
 type contentState struct {
 	kind contentKind
-	err  error // what a read of the unnamed stream fails with
+	err  error      // what a read of the unnamed stream fails with, if it does
+	wof  *wofSource // where a WOF file's content is read from, when err is nil
 }
 
 // blockingError returns the error a read of the unnamed stream fails with, or
-// nil when the stream is the content.
+// nil when the content can be read.
 func (c *contentState) blockingError() error {
 	if c == nil {
 		return nil
 	}
 	return c.err
+}
+
+// writeError returns why the unnamed stream takes no write, or nil when it is
+// the content. A WOF file that reads takes none all the same: its content is
+// not in that stream, so nothing would read the written bytes back.
+func (c *contentState) writeError() error {
+	if c != nil && c.err == nil {
+		return fmt.Errorf("%w: a write would not change what it reads as", ErrWOFCompressed)
+	}
+	return c.blockingError()
+}
+
+// wofSource returns where the content is read from when it is not the unnamed
+// stream, or nil.
+func (c *contentState) wofSource() *wofSource {
+	if c == nil {
+		return nil
+	}
+	return c.wof
 }
 
 // dataLost reports whether the file's unnamed stream is lost from its record.
@@ -80,13 +100,14 @@ func (v *Volume) resolveContent(e *MFTEntry) *contentState {
 
 	// First: a reparse point says where a stream keeps its content, which
 	// tells nothing about a stream that is not there.
-	if err := dataStreamLost(e); err != nil {
-		return &contentState{kind: contentLost, err: err}
-	}
+	lost := dataStreamLost(e)
 
 	fileAttrs, haveFileAttrs := standardFileAttributes(e)
 
 	attr := e.FindAttribute(AttrTypeReparsePoint, "")
+	if lost != nil && attr == nil {
+		return &contentState{kind: contentLost, err: lost}
+	}
 	if attr == nil {
 		// Only a filter fetching content sets this, and it does so through a
 		// reparse point; if that is gone, Windows' own flag is what is left.
@@ -101,6 +122,12 @@ func (v *Volume) resolveContent(e *MFTEntry) *contentState {
 	if err == nil {
 		reparse, err = ParseReparsePoint(value)
 	}
+	if lost != nil {
+		if err == nil && reparse.ReparseType == ReparsePointWOF {
+			lost = fmt.Errorf("%w: %w", ErrWOFCompressed, lost)
+		}
+		return &contentState{kind: contentLost, err: lost}
+	}
 	if err != nil {
 		// The tag it carries is unknown, so it may be one that keeps the
 		// content elsewhere, WOF's included.
@@ -111,7 +138,7 @@ func (v *Volume) resolveContent(e *MFTEntry) *contentState {
 	tag := reparse.ReparseType
 	switch {
 	case tag == ReparsePointWOF:
-		return wofContent(reparse.Data)
+		return v.wofContent(e, reparse.Data)
 
 	case tag == ReparsePointDedup, tag == ReparsePointHSM, tag == ReparsePointHSM2, tag == ReparsePointSIS:
 		// The stream may hold part of the content, recalled in place, but the
@@ -146,20 +173,43 @@ func elsewhere(why string) *contentState {
 	return &contentState{kind: contentElsewhere, err: fmt.Errorf("%w: %s", ErrContentElsewhere, why)}
 }
 
-// wofContent is the contentState of a WOF-compacted file whose reparse data is
-// data, naming the algorithm when it is known.
-func wofContent(data []byte) *contentState {
+// wofContent is the contentState of a WOF-compacted file e whose reparse data is
+// data: where to read its content, or why it cannot be had.
+func (v *Volume) wofContent(e *MFTEntry, data []byte) *contentState {
+	source, err := v.findWOFSource(e, data)
+	return &contentState{kind: contentWOF, err: err, wof: source}
+}
+
+func (v *Volume) findWOFSource(e *MFTEntry, data []byte) (*wofSource, error) {
 	info, err := ParseWOFExternalInfo(data)
-	switch {
-	case err != nil:
+	if err != nil {
 		// Whatever the content is, it is not the zeros the stream holds.
-		err = fmt.Errorf("%w: unreadable WOF reparse point: %v", ErrWOFCompressed, err)
-	case info.Provider == WOFProviderWIM:
-		err = fmt.Errorf("%w: content is held in a WIM archive, not on this volume", ErrWOFCompressed)
-	default:
-		err = fmt.Errorf("%w: content is %s in the %s stream", ErrWOFCompressed, info.Algorithm, WOFCompressedDataStream)
+		return nil, fmt.Errorf("%w: unreadable WOF reparse point: %v", ErrWOFCompressed, err)
 	}
-	return &contentState{kind: contentWOF, err: err}
+	if info.Provider == WOFProviderWIM {
+		return nil, fmt.Errorf("%w: content is held in a WIM archive, not on this volume", ErrWOFCompressed)
+	}
+
+	unnamed := unnamedDataAttribute(e)
+	if unnamed == nil {
+		return nil, fmt.Errorf("%w: the unnamed $DATA stream, which gives the content's size, is missing", ErrWOFCompressed)
+	}
+	stream := e.namedDataAttribute(WOFCompressedDataStream)
+	if stream == nil {
+		err := fmt.Errorf("%w: the %s stream holding the %s content is missing",
+			ErrWOFCompressed, WOFCompressedDataStream, info.Algorithm)
+		if listErr := e.AttributeListError(); listErr != nil {
+			err = fmt.Errorf("%w, and it may be in what the $ATTRIBUTE_LIST could not bring in: %w", err, listErr)
+		}
+		return nil, err
+	}
+	support := stream.ReadSupport()
+	v.applyCompressionSupport(&support, uint64(e.RecordNumber), stream)
+	if !support.Readable {
+		return nil, fmt.Errorf("%w: the %s stream cannot be read: %w",
+			ErrWOFCompressed, WOFCompressedDataStream, support.BlockingError)
+	}
+	return newWOFSource(info.Algorithm, stream, attributeSize(unnamed))
 }
 
 // isPlaceholderTag reports whether tag marks a placeholder: a file whose
@@ -287,14 +337,15 @@ func standardFileAttributes(e *MFTEntry) (uint32, bool) {
 	return si.FileAttributes, true
 }
 
-// applyContentSupport marks a stream's read support unreadable when its
-// content is not in it. state is the stream's own, from contentForStream.
+// applyContentSupport corrects a stream's read support when its content is not
+// in it: to unreadable, unless the content can be read from where it is. state
+// is the stream's own, from contentForStream.
 func applyContentSupport(support *FileReadSupport, state *contentState) {
 	if state == nil {
 		return
 	}
 
-	support.Readable = false
+	support.Readable = state.err == nil
 	support.BlockingError = state.err
 	support.WOFCompressed = state.kind == contentWOF
 	support.ContentElsewhere = state.kind == contentElsewhere
