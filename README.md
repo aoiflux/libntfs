@@ -1,19 +1,39 @@
-# libntfs
+<div align="center">
 
-Thread-safe, production-focused NTFS parsing in pure Go.
+<img src="assets/logo.svg" alt="libntfs" width="520">
+
+<h1>libntfs</h1>
+
+**Thread-safe NTFS parsing in pure Go, for forensics, tooling and systems work.**
+
+[![Go Reference](https://pkg.go.dev/badge/github.com/aoiflux/libntfs.svg)](https://pkg.go.dev/github.com/aoiflux/libntfs)
+[![CI](https://github.com/aoiflux/libntfs/actions/workflows/ci.yml/badge.svg)](https://github.com/aoiflux/libntfs/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/aoiflux/libntfs)](https://github.com/aoiflux/libntfs/releases)
+[![Go version](https://img.shields.io/github/go-mod/go-version/aoiflux/libntfs)](go.mod)
+[![License: MIT](https://img.shields.io/github/license/aoiflux/libntfs)](LICENSE)
+
+[Quick start](#quick-start) ·
+[Features](#feature-support) ·
+[API](#api-highlights) ·
+[Errors](#error-handling) ·
+[Examples](#examples) ·
+[Changelog](CHANGELOG.md)
+
+</div>
 
 libntfs reads NTFS volumes and disk images with strong validation, typed errors,
 and an API designed for tooling, forensics workflows, and systems integration.
 
 ## Why libntfs
 
-- A reader first: `OpenReadOnly` gives a volume that cannot write, whatever the
-  handle behind it supports
-- Thread-safe public API suitable for concurrent reads
-- Zero external dependencies (Go standard library only)
-- Strong bounds checking and corruption-aware parsing
-- Typed errors for robust caller-side handling
-- Practical examples for listing, traversal, and extraction
+- **A reader first.** `OpenReadOnly` gives a volume that cannot write, whatever
+  the handle behind it supports.
+- **Safe to share.** The public API is thread-safe and suits concurrent reads.
+- **No dependencies.** Go standard library only.
+- **Built for damage.** Strong bounds checking and corruption-aware parsing.
+- **Loud failures.** Typed errors let a caller tell one cause from another.
+- **Ready to try.** [Practical examples](#examples) for listing, traversal, and
+  extraction.
 
 ## Installation
 
@@ -21,9 +41,7 @@ and an API designed for tooling, forensics workflows, and systems integration.
 go get github.com/aoiflux/libntfs
 ```
 
-## Go Version
-
-- Requires Go 1.25+
+Requires Go 1.25 or later.
 
 ## Quick Start
 
@@ -70,6 +88,23 @@ func main() {
     }
 }
 ```
+
+## Guide
+
+| I want to | Read |
+|---|---|
+| Open evidence without any risk of writing to it | [Read-Only and Write Modes](#read-only-and-write-modes) |
+| Know whether a file can be read, and read it | [Reading and writing file content](#reading-and-writing-file-content) |
+| List a whole volume with paths, or get a JSON report | [Paths, Walks, and Reports](#paths-walks-and-reports) |
+| Be told about every record a walk could not deliver | [Walks that account for every record](#walks-that-account-for-every-record) |
+| Refuse a volume that is not exactly well formed | [Strict mode](#strict-mode) |
+| Parse an extracted `$MFT` with no volume | [Parsing a Standalone $MFT](#parsing-a-standalone-mft) |
+| Read alternate data streams, owners and permissions | [Alternate Data Streams and Access Control](#alternate-data-streams-and-access-control) |
+| Find where a file's bytes sit on the disk | [File Layout and Fragmentation](#file-layout-and-fragmentation) |
+| Read links, extended attributes and WSL metadata | [Extended Attributes and Reparse Points](#extended-attributes-and-reparse-points) |
+| Build a timeline of file changes | [USN Change Journal](#usn-change-journal) |
+| Look at individual metadata operations | [Transaction Log ($LogFile)](#transaction-log-logfile) |
+| Handle a failure by its cause | [Error Handling](#error-handling) |
 
 ## Read-Only and Write Modes
 
@@ -138,257 +173,339 @@ No read path reaches it.
 
 ## Feature Support
 
-Implemented:
+### Implemented
 
-- Read-only open mode that refuses every write regardless of the handle behind
-  it, plus a base offset for a partition inside a whole-disk image, which every
-  reported offset includes
-- Capability introspection, separating what NTFS cannot record from what this
-  volume happens not to have
-- NTFS boot sector parsing and validation, for sectors from 256 to 4096 bytes
-  and clusters up to 2 MiB
-- MFT parsing with cache-backed entry lookup, and a `$MFT` run list checked
-  against the volume so a damaged one cannot report more records than the disk
-  holds
-- LZNT1-compressed stream decoding, with the compression unit read as the log2
-  shift NTFS stores
-- Windows Overlay Filter (CompactOS) decompression: a compacted file reads as
-  its content, in all four formats (XPRESS4K, XPRESS8K, XPRESS16K and LZX)
-- Path reconstruction from an MFT record, including for deleted and orphaned
-  entries, and a whole-volume walk that carries paths and parent references
-- Resident and non-resident attribute parsing
-- Data run parsing and sparse run handling
-- File and directory access by MFT entry and path
-- Directory index parsing ($INDEX_ROOT and $INDEX_ALLOCATION), honouring
-  B-tree reachability and $BITMAP:$I30
-- Deleted directory entry recovery from index slack and from freed or
-  unreachable INDX blocks
-  (flagged via DirEntry.Deleted)
-- Node-by-node access to any index B-tree: $I30 and the view indexes ($R, $SII,
-  $SDH, $O, $Q)
-- NTFS file name collation through the volume's $UpCase, and the default table
-  Windows and mkntfs write
-- Every $FILE_NAME of a file, including hard links held in extension records,
-  each checked to name the file back
-- Opt-in strict mode that turns tolerated damage into errors naming the record,
-  index and VCN
-- Pure codecs for image generators: fixups, runlists, FILETIME, reparse buffers
-  and $UpCase
-- Update sequence (fixup) validation
-- Standalone $MFT record parsing without a volume
-- Alternate data stream enumeration and reading
-- Fragment mapping on both axes: where a region sits in the stream and where its
-  bytes sit on the volume, holes included
-- Extended attribute parsing ($EA and $EA_INFORMATION), including WSL metadata
-- Reparse point parsing with target resolution for symlinks, junctions, and WSL
-  symlinks
-- WSL POSIX metadata decoding (mode, owner, group, POSIX timestamps) from both
-  the WSL2 LXATTRB layout and WSL1's separate attributes, plus POSIX extended
-  attributes
-- Security descriptor parsing with $Secure lookup (owner, group, DACL, SACL)
-- USN change journal parsing from a volume or an extracted $J file
-- $LogFile transaction log parsing, including records split across page
-  boundaries, from a volume or an extracted $LogFile
-- File name namespace handling (DOS/Win32/WinDOS/POSIX)
-- Typed error model with context wrappers (including path traversal errors)
+**Volumes and records**
 
-Current limitations:
+| Feature | Details |
+|---|---|
+| Read-only mode | Refuses every write regardless of the handle behind it |
+| Base offset | Opens a partition inside a whole-disk image; every reported offset includes it |
+| Boot sector | Parsed and validated, for sectors from 256 to 4096 bytes and clusters up to 2 MiB |
+| MFT | Cache-backed entry lookup, and a `$MFT` run list checked against the volume so a damaged one cannot report more records than the disk holds |
+| Standalone `$MFT` | Records parse without a volume |
+| Update sequences | Fixups are validated |
+| Attributes | Resident and non-resident, with data runs and sparse runs |
+| Capabilities | Introspection that separates what NTFS cannot record from what this volume happens not to have |
 
-- Encrypted file data: detection only (returns ErrEncryptedData)
-- WOF-compacted files are read, never written. One whose content is in a WIM
-  archive is not on the volume, and reading it returns ErrWOFCompressed
-- Content held outside the file's own stream (deduplication, HSM, Single
+**File content**
+
+| Feature | Details |
+|---|---|
+| Access | Files and directories by MFT entry and by path |
+| Alternate data streams | Enumerated and read |
+| NTFS compression | LZNT1 streams, with the compression unit read as the log2 shift NTFS stores |
+| CompactOS (Windows Overlay Filter) | A compacted file reads as its content, in all four formats: XPRESS4K, XPRESS8K, XPRESS16K and LZX |
+| Fragment maps | Both axes: where a region sits in the stream and where its bytes sit on the volume, holes included |
+
+**Names, directories and paths**
+
+| Feature | Details |
+|---|---|
+| Directory indexes | `$INDEX_ROOT` and `$INDEX_ALLOCATION`, honouring B-tree reachability and `$BITMAP:$I30` |
+| Deleted entries | Recovered from index slack and from freed or unreachable INDX blocks, flagged through `DirEntry.Deleted` |
+| Any index B-tree | Node-by-node access to `$I30` and the view indexes (`$R`, `$SII`, `$SDH`, `$O`, `$Q`) |
+| Paths | Rebuilt from an MFT record, including for deleted and orphaned entries, and a whole-volume walk that carries paths and parent references |
+| Hard links | Every `$FILE_NAME` of a file, including those held in extension records, each checked to name the file back |
+| Namespaces | DOS, Win32, WinDOS and POSIX |
+| Collation | Through the volume's `$UpCase`, and the default table Windows and mkntfs write |
+
+**Metadata and journals**
+
+| Feature | Details |
+|---|---|
+| Security | Owner, group, DACL and SACL, with `$Secure` lookup |
+| Extended attributes | `$EA` and `$EA_INFORMATION`, including WSL metadata |
+| Reparse points | Targets resolved for symlinks, junctions and WSL symlinks |
+| WSL POSIX metadata | Mode, owner, group and POSIX timestamps, from both the WSL2 `LXATTRB` layout and WSL1's separate attributes, plus POSIX extended attributes |
+| USN change journal | From a volume or an extracted `$J` file |
+| `$LogFile` | From a volume or an extracted `$LogFile`, including records split across page boundaries |
+
+**For tools and image generators**
+
+| Feature | Details |
+|---|---|
+| Strict mode | Opt-in; turns tolerated damage into errors naming the record, index and VCN |
+| Pure codecs | Fixups, runlists, FILETIME, reparse buffers and `$UpCase` |
+| Typed errors | Context wrappers, including path traversal errors |
+
+### Current limitations
+
+- **Encrypted file data:** detection only (returns `ErrEncryptedData`)
+- **WOF-compacted files** are read, never written. One whose content is in a WIM
+  archive is not on the volume, and reading it returns `ErrWOFCompressed`
+- **Content held outside the file's own stream** (deduplication, HSM, Single
   Instance Storage, container layers, and placeholders not yet fetched):
-  detection only. Reading the unnamed stream returns ErrContentElsewhere
-- A file that lost its unnamed $DATA from its record is caught only when its
-  $FILE_NAME gives the stream a size or its $ATTRIBUTE_LIST was not resolved in
-  full (ErrDataStreamLost). Windows often leaves that size at 0, and a record
+  detection only. Reading the unnamed stream returns `ErrContentElsewhere`
+- **A file that lost its unnamed `$DATA`** from its record is caught only when its
+  `$FILE_NAME` gives the stream a size or its `$ATTRIBUTE_LIST` was not resolved
+  in full (`ErrDataStreamLost`). Windows often leaves that size at 0, and a record
   with no unnamed stream and nothing saying it had one reads as before
-- $LogFile is read, not replayed: records are decoded and handed over, but
+- **`$LogFile` is read, not replayed:** records are decoded and handed over, but
   reconstructing file content from redo data, undoing to a consistent state, and
   replaying transactions are out of scope
-- The $LogFile walk's layout rules were proven on logs Windows shut down
+- **The `$LogFile` walk's layout rules** were proven on logs Windows shut down
   cleanly. A log from a running machine, such as a checkpoint of a live virtual
   machine, is walked by the same rules; until one has been tested, a walk given
-  StopOnReadError or OnSkip may report a stretch there, such as a page torn by
+  `StopOnReadError` or `OnSkip` may report a stretch there, such as a page torn by
   the write the snapshot interrupted, that NTFS's own recovery would accept
-- $LogFile dirty page and transaction table entries are exposed raw rather than
-  decoded; the open attribute table is decoded, so LogRecord.TargetAttribute
-  resolves to a file and stream through (*Volume).LogAttributeTable
-- Log operations above 0x22 are undocumented and reported as hex. One (0x25)
-  occurs on real volumes and is described in logfile.go, but not named
-- Standalone $MFT records expose metadata and data run maps, but their content
+- **`$LogFile` dirty page and transaction table entries** are exposed raw rather than
+  decoded; the open attribute table is decoded, so `LogRecord.TargetAttribute`
+  resolves to a file and stream through `(*Volume).LogAttributeTable`
+- **Log operations above 0x22** are undocumented and reported as hex. One (0x25)
+  occurs on real volumes and is described in [logfile.go](logfile.go), but not named
+- **Standalone `$MFT` records** expose metadata and data run maps, but their content
   cannot be read: that requires cluster access, which only a Volume provides
-- Write support is off unless a volume is deliberately opened for it, and is
+- **Write support** is off unless a volume is deliberately opened for it, and is
   limited to in-place overwrite: no file growth or truncation, no sparse,
   compressed, or encrypted streams, and a resident value cannot change length
-- The codecs encode values only: libntfs builds no records, attributes, index
+- **The codecs encode values only:** libntfs builds no records, attributes, index
   B-trees or volumes
-- Strict mode does not check SID or Unicode collations
+- **Strict mode** does not check SID or Unicode collations
 
 ## API Highlights
 
-Volume-level:
+The full reference is on
+[pkg.go.dev](https://pkg.go.dev/github.com/aoiflux/libntfs). Open a group to see
+its main calls.
 
-- OpenReadOnly(reader io.ReaderAt) (*Volume, error)
-- OpenWithOptions(reader io.ReaderAt, opts Options) (*Volume, error)
-- Open(reader io.ReaderAt) (*Volume, error)
-- (*Volume).IsReadOnly() bool
-- (*Volume).IsWritable() bool
-- (*Volume).Open(entryNum uint64) (*File, error), by record number, also for a
-  live record with no name
-- (*Volume).OpenPath(filePath string) (*File, error)
-- (*Volume).GetRootDirectory() (*File, error)
-- (*Volume).IsStrict() bool
-- (*Volume).UpCase() (UpCase, error)
-- (*Volume).VerifyReparseIndex() error
+<details open>
+<summary><b>Volume: open, look up, verify</b></summary>
 
-MFT-level:
+```go
+OpenReadOnly(reader io.ReaderAt) (*Volume, error)
+OpenWithOptions(reader io.ReaderAt, opts Options) (*Volume, error)
+Open(reader io.ReaderAt) (*Volume, error)
+(*Volume).IsReadOnly() bool
+(*Volume).IsWritable() bool
+(*Volume).Open(entryNum uint64) (*File, error) // by record number, also for a live record with no name
+(*Volume).OpenPath(filePath string) (*File, error)
+(*Volume).GetRootDirectory() (*File, error)
+(*Volume).IsStrict() bool
+(*Volume).UpCase() (UpCase, error)
+(*Volume).VerifyReparseIndex() error
+```
 
-- ParseMFTRecord(buf []byte, entryNum uint64, recordSize uint32) (*MFTEntry, error)
-- ParseMFTRecordInto(entry *MFTEntry, buf []byte, entryNum uint64, recordSize uint32) error
-- (*Volume).GetMFTEntry(entryNum uint64) (*MFTEntry, error)
-- (*Volume).MFTEntryCount() (uint64, error)
-- (*Volume).MFTDataRunsError() error
-- (*Volume).MFTRecordInUse(entryNum uint64) (bool, error)
-- (*Volume).EachMFTEntry(fn func(entryNum uint64, e *MFTEntry) error) error
-- (*Volume).EachMFTEntryContext(ctx context.Context, fn func(entryNum uint64, e *MFTEntry) error) error
-- (*MFTEntry).FileNames() ([]*FileName, error)
-- (*MFTEntry).AttributeListError() error
+</details>
 
-Path- and walk-level:
+<details>
+<summary><b>MFT records</b></summary>
 
-- (*Volume).PathFor(entryNum uint64) (string, error)
-- (*Volume).WalkFiles(ctx context.Context, cfg WalkConfig, fn func(path string, parentRef uint64, parentSeq uint16, e *MFTEntry) error) error
-- (*Volume).WalkMFT(ctx context.Context, cfg WalkConfig, fn func(entryNum uint64, e *MFTEntry) error) error
-- (*Volume).Report() (*NTFSReport, error)
-- (*Volume).ReportContext(ctx context.Context) (*NTFSReport, error)
-- (*Volume).ReportWithConfig(ctx context.Context, cfg WalkConfig) (*NTFSReport, error)
-- WalkConfig.StopOnReadError, WalkConfig.OnSkip, SkipReason
+```go
+ParseMFTRecord(buf []byte, entryNum uint64, recordSize uint32) (*MFTEntry, error)
+ParseMFTRecordInto(entry *MFTEntry, buf []byte, entryNum uint64, recordSize uint32) error
+(*Volume).GetMFTEntry(entryNum uint64) (*MFTEntry, error)
+(*Volume).MFTEntryCount() (uint64, error)
+(*Volume).MFTDataRunsError() error
+(*Volume).MFTRecordInUse(entryNum uint64) (bool, error)
+(*Volume).EachMFTEntry(fn func(entryNum uint64, e *MFTEntry) error) error
+(*Volume).EachMFTEntryContext(ctx context.Context, fn func(entryNum uint64, e *MFTEntry) error) error
+(*MFTEntry).FileNames() ([]*FileName, error)
+(*MFTEntry).AttributeListError() error
+```
 
-File-level:
+</details>
 
-- (*File).Read(p []byte) (int, error)
-- (*File).ReadAt(p []byte, offset int64) (int, error)
-- (*File).ReadAll() ([]byte, error)
-- (*File).ReadDir() ([]DirEntry, error)
-- (*File).ReadSupport() FileReadSupport
+<details>
+<summary><b>Paths, walks and reports</b></summary>
 
-Index-level:
+```go
+(*Volume).PathFor(entryNum uint64) (string, error)
+(*Volume).WalkFiles(ctx context.Context, cfg WalkConfig, fn func(path string, parentRef uint64, parentSeq uint16, e *MFTEntry) error) error
+(*Volume).WalkMFT(ctx context.Context, cfg WalkConfig, fn func(entryNum uint64, e *MFTEntry) error) error
+(*Volume).Report() (*NTFSReport, error)
+(*Volume).ReportContext(ctx context.Context) (*NTFSReport, error)
+(*Volume).ReportWithConfig(ctx context.Context, cfg WalkConfig) (*NTFSReport, error)
+WalkConfig.StopOnReadError, WalkConfig.OnSkip, SkipReason
+```
 
-- (*File).ReadIndexRoot(name string) (*IndexRoot, error)
-- (*File).ReadIndexBlock(name string, vcn int64) (*IndexBlock, error)
-- (*File).IndexBitmap(name string) ([]byte, error)
-- (*File).WalkIndex(name string, fn func(e IndexEntry, depth int, vcn int64) error) error
+</details>
 
-Codec-level (pure functions over bytes, no Volume needed):
+<details>
+<summary><b>Files and directories</b></summary>
 
-- ApplyFixup(buf []byte) error
-- ProtectFixup(buf []byte, usn uint16) error
-- DecodeRunlist(buf []byte) ([]DataRun, error)
-- EncodeRunlist(runs []DataRun) []byte
-- ParseFileName(data []byte) (*FileName, error)
-- FiletimeToTime(v uint64) time.Time
-- TimeToFiletime(t time.Time) uint64
-- DefaultUpCase() UpCase
-- ParseUpCase(b []byte) (UpCase, error)
-- (UpCase).Bytes() []byte
-- (UpCase).ToUpper(c uint16) uint16
-- (UpCase).Compare(a, b string) int
-- CollateULong(a, b []byte) int
-- CollateULongs(a, b []byte) int
-- EncodeSymlinkReparse(substitute, print string, relative bool) ([]byte, error)
-- EncodeMountPointReparse(substitute, print string) ([]byte, error)
+```go
+(*File).Read(p []byte) (int, error)
+(*File).ReadAt(p []byte, offset int64) (int, error)
+(*File).ReadAll() ([]byte, error)
+(*File).ReadDir() ([]DirEntry, error)
+(*File).ReadSupport() FileReadSupport
+```
 
-Identity-level:
+</details>
 
-- (*File).EntryNumber() uint64
-- (*File).SequenceNumber() uint16
-- (*File).FileReference() uint64
-- MakeFileReference(entryNum uint64, sequence uint16) uint64
-- FileReferenceEntry(ref uint64) uint64
-- FileReferenceSequence(ref uint64) uint16
+<details>
+<summary><b>Index B-trees</b></summary>
 
-Write-level (requires a volume opened writable):
+```go
+(*File).ReadIndexRoot(name string) (*IndexRoot, error)
+(*File).ReadIndexBlock(name string, vcn int64) (*IndexBlock, error)
+(*File).IndexBitmap(name string) ([]byte, error)
+(*File).WalkIndex(name string, fn func(e IndexEntry, depth int, vcn int64) error) error
+```
 
-- (*File).Write(p []byte) (int, error)
-- (*File).WriteAt(p []byte, offset int64) (int, error)
-- (*Volume).WriteAt(p []byte, offset int64) (int, error)
-- (*Volume).WriteDataRuns(runs []DataRun, offset int64, buf []byte) (int, error)
+</details>
 
-Stream-level:
+<details>
+<summary><b>Codecs: pure functions over bytes, no Volume needed</b></summary>
 
-- (*File).Streams() []StreamInfo
-- (*File).OpenStream(name string) (*File, error)
-- (*MFTEntry).DataStreams() []*Attribute
+```go
+ApplyFixup(buf []byte) error
+ProtectFixup(buf []byte, usn uint16) error
+DecodeRunlist(buf []byte) ([]DataRun, error)
+EncodeRunlist(runs []DataRun) []byte
+ParseFileName(data []byte) (*FileName, error)
+FiletimeToTime(v uint64) time.Time
+TimeToFiletime(t time.Time) uint64
+DefaultUpCase() UpCase
+ParseUpCase(b []byte) (UpCase, error)
+(UpCase).Bytes() []byte
+(UpCase).ToUpper(c uint16) uint16
+(UpCase).Compare(a, b string) int
+CollateULong(a, b []byte) int
+CollateULongs(a, b []byte) int
+EncodeSymlinkReparse(substitute, print string, relative bool) ([]byte, error)
+EncodeMountPointReparse(substitute, print string) ([]byte, error)
+```
 
-Layout-level:
+</details>
 
-- (*File).Fragments() ([]FileFragment, error)
-- (*File).IsFragmented() bool
-- (*Volume).AttributeFragments(attr *Attribute) ([]FileFragment, error)
+<details>
+<summary><b>Record identity</b></summary>
 
-Metadata-level:
+```go
+(*File).EntryNumber() uint64
+(*File).SequenceNumber() uint16
+(*File).FileReference() uint64
+MakeFileReference(entryNum uint64, sequence uint16) uint64
+FileReferenceEntry(ref uint64) uint64
+FileReferenceSequence(ref uint64) uint16
+```
 
-- ParseExtendedAttributes(buf []byte) ([]ExtendedAttribute, error)
-- EachExtendedAttribute(buf []byte, fn func(ExtendedAttribute) error) error
-- ParseEAInformation(buf []byte) (*EAInfo, error)
-- (*File).ExtendedAttributes() ([]ExtendedAttribute, error)
-- (*File).EAInformation() (*EAInfo, error)
-- ParseReparsePoint(buf []byte) (*ReparsePoint, error)
-- (*File).ReparsePoint() (*ReparsePoint, error)
-- (*ReparsePoint).Target() (substituteName, printName string, ok bool)
-- ParseWOFExternalInfo(data []byte) (WOFInfo, error)
-- ParseLinuxAttributes(buf []byte) (*LinuxAttributes, error)
-- (*File).LinuxAttributes() (*LinuxAttributes, error)
-- ParseLinuxExtendedAttributes(buf []byte) ([]LinuxExtendedAttribute, error)
-- (*File).LinuxExtendedAttributes() ([]LinuxExtendedAttribute, error)
+</details>
 
-Journal-level:
+<details>
+<summary><b>Writing: needs a volume opened writable</b></summary>
 
-- ParseUSNRecord(buf []byte) (*USNRecord, int, error)
-- EachUSNRecord(buf []byte, fn func(*USNRecord) error) error
-- EachUSNRecordContext(ctx context.Context, buf []byte, fn func(*USNRecord) error) error
-- EachUSNRecordWithConfig(ctx context.Context, buf []byte, cfg USNWalkConfig, fn func(*USNRecord) error) error
-- (*Volume).OpenUSNJournal() (*File, error)
-- (*Volume).EachUSNRecord(fn func(*USNRecord) error) error
-- (*Volume).EachUSNRecordContext(ctx context.Context, fn func(*USNRecord) error) error
-- (*Volume).EachUSNRecordWithConfig(ctx context.Context, cfg USNWalkConfig, fn func(*USNRecord) error) error
-- USNWalkConfig.StopOnReadError, USNWalkConfig.OnSkip, StreamError
+```go
+(*File).Write(p []byte) (int, error)
+(*File).WriteAt(p []byte, offset int64) (int, error)
+(*Volume).WriteAt(p []byte, offset int64) (int, error)
+(*Volume).WriteDataRuns(runs []DataRun, offset int64, buf []byte) (int, error)
+```
 
-Log-level:
+</details>
 
-- ParseLogRestartPage(buf []byte) (*LogRestartArea, error)
-- ParseLogRecord(buf []byte) (*LogRecord, int, error)
-- EachLogRecord(buf []byte, fn func(*LogRecord) error) error
-- EachLogRecordContext(ctx context.Context, buf []byte, fn func(*LogRecord) error) error
-- EachLogRecordWithConfig(ctx context.Context, buf []byte, cfg LogWalkConfig, fn func(*LogRecord) error) error
-- (*Volume).OpenLogFile() (*File, error)
-- (*Volume).LogRestartArea() (*LogRestartArea, error)
-- (*Volume).EachLogRecord(fn func(*LogRecord) error) error
-- (*Volume).EachLogRecordContext(ctx context.Context, fn func(*LogRecord) error) error
-- (*Volume).EachLogRecordWithConfig(ctx context.Context, cfg LogWalkConfig, fn func(*LogRecord) error) error
-- LogWalkConfig.StopOnReadError, LogWalkConfig.OnSkip, ErrInvalidLogRestartArea
-- GroupLogTransactions(records []*LogRecord) []LogTransaction
-- (*Volume).LogAttributeTable() (*LogAttributeTable, error)
-- (*LogAttributeTable).Resolve(record *LogRecord) (LogOpenAttributeEntry, bool)
-- ParseLogOpenAttributeTable(buf []byte) ([]LogOpenAttributeEntry, error)
-- ParseLogAttributeNames(buf []byte) (map[uint32]string, error)
-- ParseLogRestartTable(buf []byte) (*LogRestartTable, error)
-- (*LogRecord).RestartTable() (*LogRestartTable, error)
+<details>
+<summary><b>Data streams</b></summary>
 
-Security-level:
+```go
+(*File).Streams() []StreamInfo
+(*File).OpenStream(name string) (*File, error)
+(*MFTEntry).DataStreams() []*Attribute
+```
 
-- ParseSecurityDescriptor(buf []byte) (*SecurityDescriptor, error)
-- (*File).SecurityDescriptor() (*SecurityDescriptor, error)
-- (*Volume).SecurityDescriptorByID(securityID uint32) (*SecurityDescriptor, error)
-- (*Volume).EachSecurityDescriptor(fn func(securityID uint32, sd *SecurityDescriptor) error) error
-- (*Volume).EachSecurityDescriptorWithConfig(ctx context.Context, cfg SecurityWalkConfig, fn func(securityID uint32, sd *SecurityDescriptor) error) error
-- SecurityWalkConfig.StopOnReadError, SecurityWalkConfig.OnSkip, SecurityDescriptorError
+</details>
 
-Attribute-level:
+<details>
+<summary><b>Layout on disk</b></summary>
 
-- (*Attribute).ReadSupport() FileReadSupport
+```go
+(*File).Fragments() ([]FileFragment, error)
+(*File).IsFragmented() bool
+(*Volume).AttributeFragments(attr *Attribute) ([]FileFragment, error)
+```
+
+</details>
+
+<details>
+<summary><b>Extended attributes, reparse points and WSL metadata</b></summary>
+
+```go
+ParseExtendedAttributes(buf []byte) ([]ExtendedAttribute, error)
+EachExtendedAttribute(buf []byte, fn func(ExtendedAttribute) error) error
+ParseEAInformation(buf []byte) (*EAInfo, error)
+(*File).ExtendedAttributes() ([]ExtendedAttribute, error)
+(*File).EAInformation() (*EAInfo, error)
+ParseReparsePoint(buf []byte) (*ReparsePoint, error)
+(*File).ReparsePoint() (*ReparsePoint, error)
+(*ReparsePoint).Target() (substituteName, printName string, ok bool)
+ParseWOFExternalInfo(data []byte) (WOFInfo, error)
+ParseLinuxAttributes(buf []byte) (*LinuxAttributes, error)
+(*File).LinuxAttributes() (*LinuxAttributes, error)
+ParseLinuxExtendedAttributes(buf []byte) ([]LinuxExtendedAttribute, error)
+(*File).LinuxExtendedAttributes() ([]LinuxExtendedAttribute, error)
+```
+
+</details>
+
+<details>
+<summary><b>USN change journal</b></summary>
+
+```go
+ParseUSNRecord(buf []byte) (*USNRecord, int, error)
+EachUSNRecord(buf []byte, fn func(*USNRecord) error) error
+EachUSNRecordContext(ctx context.Context, buf []byte, fn func(*USNRecord) error) error
+EachUSNRecordWithConfig(ctx context.Context, buf []byte, cfg USNWalkConfig, fn func(*USNRecord) error) error
+(*Volume).OpenUSNJournal() (*File, error)
+(*Volume).EachUSNRecord(fn func(*USNRecord) error) error
+(*Volume).EachUSNRecordContext(ctx context.Context, fn func(*USNRecord) error) error
+(*Volume).EachUSNRecordWithConfig(ctx context.Context, cfg USNWalkConfig, fn func(*USNRecord) error) error
+USNWalkConfig.StopOnReadError, USNWalkConfig.OnSkip, StreamError
+```
+
+</details>
+
+<details>
+<summary><b>$LogFile</b></summary>
+
+```go
+ParseLogRestartPage(buf []byte) (*LogRestartArea, error)
+ParseLogRecord(buf []byte) (*LogRecord, int, error)
+EachLogRecord(buf []byte, fn func(*LogRecord) error) error
+EachLogRecordContext(ctx context.Context, buf []byte, fn func(*LogRecord) error) error
+EachLogRecordWithConfig(ctx context.Context, buf []byte, cfg LogWalkConfig, fn func(*LogRecord) error) error
+(*Volume).OpenLogFile() (*File, error)
+(*Volume).LogRestartArea() (*LogRestartArea, error)
+(*Volume).EachLogRecord(fn func(*LogRecord) error) error
+(*Volume).EachLogRecordContext(ctx context.Context, fn func(*LogRecord) error) error
+(*Volume).EachLogRecordWithConfig(ctx context.Context, cfg LogWalkConfig, fn func(*LogRecord) error) error
+LogWalkConfig.StopOnReadError, LogWalkConfig.OnSkip, ErrInvalidLogRestartArea
+GroupLogTransactions(records []*LogRecord) []LogTransaction
+(*Volume).LogAttributeTable() (*LogAttributeTable, error)
+(*LogAttributeTable).Resolve(record *LogRecord) (LogOpenAttributeEntry, bool)
+ParseLogOpenAttributeTable(buf []byte) ([]LogOpenAttributeEntry, error)
+ParseLogAttributeNames(buf []byte) (map[uint32]string, error)
+ParseLogRestartTable(buf []byte) (*LogRestartTable, error)
+(*LogRecord).RestartTable() (*LogRestartTable, error)
+```
+
+</details>
+
+<details>
+<summary><b>Security descriptors</b></summary>
+
+```go
+ParseSecurityDescriptor(buf []byte) (*SecurityDescriptor, error)
+(*File).SecurityDescriptor() (*SecurityDescriptor, error)
+(*Volume).SecurityDescriptorByID(securityID uint32) (*SecurityDescriptor, error)
+(*Volume).EachSecurityDescriptor(fn func(securityID uint32, sd *SecurityDescriptor) error) error
+(*Volume).EachSecurityDescriptorWithConfig(ctx context.Context, cfg SecurityWalkConfig, fn func(securityID uint32, sd *SecurityDescriptor) error) error
+SecurityWalkConfig.StopOnReadError, SecurityWalkConfig.OnSkip, SecurityDescriptorError
+```
+
+</details>
+
+<details>
+<summary><b>Attributes</b></summary>
+
+```go
+(*Attribute).ReadSupport() FileReadSupport
+```
+
+</details>
+
+### Directory listings
 
 `ReadDir` returns both allocated and recoverable deleted names. Use
 `DirEntry.Deleted` to distinguish deleted entries. An INDX block is live, as
@@ -1028,8 +1145,8 @@ map streams that are not reachable as a `File` — `$Bitmap`, `$Secure:$SDS`,
 
 Extended attributes are where the Windows Subsystem for Linux keeps POSIX
 metadata that no Windows tool surfaces: `LXATTRB` holds mode, owner, and the
-POSIX timestamps, `LX.<NAME>` or `LXXATTR` holds user extended attributes, and `$LXUID`,
-`$LXGID`, and `$LXMOD` carry those fields for files created by WSL1.
+POSIX timestamps, `LX.<NAME>` or `LXXATTR` holds user extended attributes, and
+`$LXUID`, `$LXGID`, and `$LXMOD` carry those fields for files created by WSL1.
 
 ```go
 eas, err := file.ExtendedAttributes()
@@ -1380,8 +1497,7 @@ err = vol.EachLogRecord(func(r *libntfs.LogRecord) error {
     if !ok {
         return nil // The log wrapped past the dump covering this attribute
     }
-    fmt.Printf("LSN %d  %s  ->  MFT entry %d %s
-",
+    fmt.Printf("LSN %d  %s  ->  MFT entry %d %s\n",
         r.LSN, r.RedoOperationName(), entry.RecordNumber, entry.AttributeTypeName())
     return nil
 })
@@ -1408,7 +1524,6 @@ One shape to know about: an `AttributeNamesDump` is a table dump but *not* a
 restart table — its data is a bare run of names with no table header. `IsTableDump`
 covers both; `IsRestartTableDump` and `RestartTable` exclude it, and
 `AttributeNames` reads it.
-
 
 ## Error Handling
 
@@ -1524,43 +1639,39 @@ Raw volume access usually requires elevated privileges.
 Windows:
 
 - Run terminal as Administrator
-- Use paths like \\.\C: or \\.\PhysicalDrive0
+- Use paths like `\\.\C:` or `\\.\PhysicalDrive0`
 
 Linux:
 
-- Use block-device paths like /dev/sda1
+- Use block-device paths like `/dev/sda1`
 - Prefer read-only/forensic-safe workflows
 
 You can also use disk image files directly on all platforms.
 
-On any platform, open evidence with `OpenReadOnly`. A device or image handle
-opened for writing is an `io.WriterAt`, and `Open` promotes one to a writable
-volume without asking.
+> [!WARNING]
+> On any platform, open evidence with `OpenReadOnly`. A device or image handle
+> opened for writing is an `io.WriterAt`, and `Open` promotes one to a writable
+> volume without asking.
 
 ## Examples
 
-- examples/basic: open volume, show metadata, list root directory
-- examples/traverse: recursive traversal and size statistics
-- examples/extract: extract a file from NTFS to local output
-- examples/windows_drive: Windows-focused raw-drive workflow
-- examples/bench: end-to-end traversal and sampled read throughput benchmark
-- examples/finfo: structured metadata for a specific file path (offsets, size,
-  fragments, timestamps)
-- examples/attrinfo: extended attributes and reparse point for a path or MFT
-  entry, with a recursive hunt for WSL metadata and links
-- examples/overwrite: guarded in-place overwrite at logical file offsets with
-  user-supplied end-bound checks
-- examples/mftdump: MFT record timeline from either a standalone $MFT file or a
-  full volume
-- examples/streams: data streams and access control for a path or MFT entry,
-  with alternate-stream hunting and extraction
-- examples/usnjrnl: USN change journal timeline from a volume or an extracted $J
-- examples/logdump: $LogFile transaction log from a volume or an extracted
-  $LogFile, with operation filtering, LSN sorting, and transaction grouping
-- examples/report: JSON report of the volume's files, optionally limited to
-  the first N
+| Example | What it does |
+|---|---|
+| [basic](examples/basic) | Open volume, show metadata, list root directory |
+| [traverse](examples/traverse) | Recursive traversal and size statistics |
+| [extract](examples/extract) | Extract a file from NTFS to local output |
+| [windows_drive](examples/windows_drive) | Windows-focused raw-drive workflow |
+| [bench](examples/bench) | End-to-end traversal and sampled read throughput benchmark |
+| [finfo](examples/finfo) | Structured metadata for a specific file path (offsets, size, fragments, timestamps) |
+| [attrinfo](examples/attrinfo) | Extended attributes and reparse point for a path or MFT entry, with a recursive hunt for WSL metadata and links |
+| [overwrite](examples/overwrite) | Guarded in-place overwrite at logical file offsets with user-supplied end-bound checks |
+| [mftdump](examples/mftdump) | MFT record timeline from either a standalone `$MFT` file or a full volume |
+| [streams](examples/streams) | Data streams and access control for a path or MFT entry, with alternate-stream hunting and extraction |
+| [usnjrnl](examples/usnjrnl) | USN change journal timeline from a volume or an extracted `$J` |
+| [logdump](examples/logdump) | `$LogFile` transaction log from a volume or an extracted `$LogFile`, with operation filtering, LSN sorting, and transaction grouping |
+| [report](examples/report) | JSON report of the volume's files, optionally limited to the first N |
 
-Run one example:
+See [examples/README.md](examples/README.md) for how to use each. Run one with:
 
 ```bash
 cd examples/basic
@@ -1591,7 +1702,7 @@ go test -run '^$' -fuzz FuzzParseReparsePoint -fuzztime 60s
 go test -run '^$' -fuzz FuzzParseDataRuns -fuzztime 60s
 ```
 
-Thirty-six targets cover every parser fed image bytes; `go test -list 'Fuzz.*' .`
+Thirty-seven targets cover every parser fed image bytes; `go test -list 'Fuzz.*' .`
 lists them. CI replays every seed and every committed crasher under
 `testdata/fuzz` as ordinary subtests on each push, on Linux, Windows and macOS.
 The Fuzz workflow (`.github/workflows/fuzz.yml`) fuzzes every target, 10 minutes
@@ -1650,14 +1761,14 @@ fsagen --manifest scene.yaml --image scene.img --image-fs ntfs --partition none
 LIBNTFS_TEST_IMAGE=scene.img go test -run TestCorpus ./...
 ```
 
+fsagen writes NTFS as mkntfs does, so this checks libntfs against a known
+answer, not against what Windows writes.
+
 A volume with WOF-compacted files checks their decoding too:
 `TestCorpusReadsWOFFiles` reads them whole, up to 4 GiB of content, and
 `TestCorpusWOFHashes` compares those listed in a `wof-sha256.txt` in the volume's
 root, which `make_corpus.ps1` writes before Windows compresses them. On Windows,
 the XPRESS decoder is also compared with the one in ntdll.
-
-fsagen writes NTFS as mkntfs does, so this checks libntfs against a known
-answer, not against what Windows writes.
 
 For the fixture-specific tests — named files carrying one of each shape,
 including WSL metadata — generate the small purpose-built volume instead, from an
@@ -1668,10 +1779,10 @@ including WSL metadata — generate the small purpose-built volume instead, from
 ```
 
 The script creates a VHD, formats it NTFS, writes the fixtures — fragmented,
-sparse, compressed, WOF-compacted, and resident files, an alternate data stream, a symlink, a
-junction, a deleted entry, and WSL metadata if a distribution is installed —
-and copies the raw volume out to `testdata/ntfs-corpus.img.gz`. On Linux,
-`mkntfs` produces an equivalent image without elevation, but that is ntfs-3g
+sparse, compressed, WOF-compacted, and resident files, an alternate data stream,
+a symlink, a junction, a deleted entry, and WSL metadata if a distribution is
+installed — and copies the raw volume out to `testdata/ntfs-corpus.img.gz`, which
+git ignores. On Linux, `mkntfs` produces an equivalent image without elevation, but that is ntfs-3g
 writing the structures rather than Windows, which is the point of the fixture.
 
 ## Project Status
@@ -1681,4 +1792,4 @@ hardening around edge cases and malformed metadata.
 
 ## License
 
-MIT. See LICENSE.
+MIT. See [LICENSE](LICENSE).
