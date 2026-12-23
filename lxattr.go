@@ -1,6 +1,8 @@
 package libntfs
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -19,6 +21,13 @@ const (
 	EANameLXGID   = "$LXGID"   // WSL1: group
 	EANameLXMOD   = "$LXMOD"   // WSL1: mode
 	EANameLXDEV   = "$LXDEV"   // WSL1: device number
+)
+
+// WSL2 stores a POSIX extended attribute set on a Windows drive as an NTFS one of
+// its own: the name in capitals after a prefix, the value after a marker.
+const (
+	linuxEANamePrefix  = "LX."
+	linuxEAValueMarker = "lxea"
 )
 
 // linuxAttributesSize is the LXATTRB structure's length.
@@ -301,12 +310,15 @@ func eaUint32(value []byte) (uint32, bool) {
 }
 
 // LinuxExtendedAttribute is one POSIX extended attribute — a user.* or
-// security.* name and its value — as stored inside WSL's LXXATTR.
+// security.* name and its value — as WSL stores it, in an NTFS extended attribute
+// of its own or inside LXXATTR.
 //
 // These are the attributes getfattr and setfattr work with from inside WSL:
 // capabilities on a binary, SELinux labels, and whatever an application chose to
-// hang off a file. On Windows they are one opaque blob inside a single NTFS
-// extended attribute, so nothing surfaces them.
+// hang off a file. No Windows tool surfaces them.
+//
+// NTFS keeps extended attribute names in capitals, so a name from an attribute
+// of its own is given in lower case, and any capitals it had are lost.
 type LinuxExtendedAttribute struct {
 	Name  string
 	Value []byte
@@ -322,9 +334,9 @@ func (a LinuxExtendedAttribute) String() string {
 //
 // LXXATTR is not a documented structure. The layout decoded here — a flags and
 // version word, then entries of next-entry offset, flags, name length, value
-// length, a NUL-terminated ASCII name, and the value — matches what WSL writes,
-// but Microsoft publishes no specification for it and a future version could
-// change it. Every field is bounds-checked against the buffer rather than
+// length, a NUL-terminated ASCII name, and the value — is inferred: Microsoft
+// publishes no specification for it, and it has not been checked against a file
+// WSL wrote. Every field is bounds-checked against the buffer rather than
 // trusted, and Version is exposed on the caller's side through the entries that
 // parse, so a layout change shows up as a parse failure rather than as plausible
 // nonsense. Validate against your own corpus before relying on it.
@@ -404,7 +416,10 @@ func ParseLinuxExtendedAttributes(buf []byte) ([]LinuxExtendedAttribute, error) 
 }
 
 // LinuxExtendedAttributes returns the POSIX extended attributes WSL stored on
-// this file, or none when it carries no LXXATTR.
+// this file, or none when it carries none.
+//
+// Those that read are returned even when another is damaged, alongside an error
+// matching ErrInvalidExtendedAttribute.
 //
 // These are separate from LinuxAttributes, which returns the mode and ownership
 // WSL keeps in LXATTRB. A file commonly has one and not the other.
@@ -414,18 +429,50 @@ func (f *File) LinuxExtendedAttributes() ([]LinuxExtendedAttribute, error) {
 		return nil, err
 	}
 
-	for _, ea := range eas {
-		if !matchesEAName(ea.Name, EANameLXXATTR) {
-			continue
-		}
-
-		attrs, err := ParseLinuxExtendedAttributes(ea.Value)
-		if err != nil {
-			return attrs, fmt.Errorf("entry %d: %w", f.entryNum, err)
-		}
-
-		return attrs, nil
+	attrs, err := linuxExtendedAttributes(eas)
+	if err != nil {
+		return attrs, fmt.Errorf("entry %d: %w", f.entryNum, err)
 	}
 
-	return nil, nil
+	return attrs, nil
+}
+
+func linuxExtendedAttributes(eas []ExtendedAttribute) ([]LinuxExtendedAttribute, error) {
+	var attrs []LinuxExtendedAttribute
+	var errs []error
+
+	for _, ea := range eas {
+		switch {
+		case matchesEAName(ea.Name, EANameLXXATTR):
+			packed, err := ParseLinuxExtendedAttributes(ea.Value)
+			attrs = append(attrs, packed...)
+			if err != nil {
+				errs = append(errs, err)
+			}
+
+		case strings.HasPrefix(ea.Name, linuxEANamePrefix):
+			name := ea.Name[len(linuxEANamePrefix):]
+			value, marked := bytes.CutPrefix(ea.Value, []byte(linuxEAValueMarker))
+			if name == "" || !marked {
+				errs = append(errs, fmt.Errorf("%w: %q is not a POSIX attribute as WSL stores one",
+					ErrInvalidExtendedAttribute, ea.Name))
+				continue
+			}
+			attrs = append(attrs, LinuxExtendedAttribute{Name: lowerASCII(name), Value: value})
+		}
+	}
+
+	return attrs, errors.Join(errs...)
+}
+
+// lowerASCII leaves other bytes as they are, where strings.ToLower would replace
+// any that are not UTF-8.
+func lowerASCII(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
 }

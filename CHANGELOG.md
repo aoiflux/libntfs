@@ -40,8 +40,18 @@ live file `WalkFiles` delivers, including the ones nothing names.
   a short file. A disk error keeps its own type.
 - `ErrExtensionRecord`.
 
+### Fixed
+
+- `LinuxExtendedAttributes` returned nothing, and no error, for POSIX extended
+  attributes WSL2 set on a Windows drive. WSL2 stores each as an NTFS attribute
+  of its own (`LX.USER.ORIGIN`), and only `LXXATTR` was read. Names come back in
+  lower case, since NTFS keeps them in capitals. A damaged attribute no longer
+  hides the ones after it.
+
 ### Documented
 
+- The `LXXATTR` layout is inferred, and has not been checked against a file WSL
+  wrote. The documentation said it matched.
 - `WriteAt` still refuses a WOF-compacted file, with `ErrWriteUnsupported`.
 
 ### Tests

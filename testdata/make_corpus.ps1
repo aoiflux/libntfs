@@ -75,9 +75,11 @@ try {
     [IO.File]::WriteAllBytes("$drive\plain.bin", $filler)
 
     # A fragmented file: interleave two growing files so neither stays
-    # contiguous, which is how fragmentation actually arises.
-    $chunk = [byte[]]::new(64KB)
-    [System.Random]::new(2).NextBytes($chunk)
+    # contiguous, which is how fragmentation actually arises. The content repeats
+    # every 4 KB, so the image still compresses well.
+    $page = [byte[]]::new(4KB)
+    [System.Random]::new(2).NextBytes($page)
+    $chunk = [byte[]]($page * 16)
     $a = [IO.File]::Open("$drive\fragmented.bin", 'Create')
     $b = [IO.File]::Open("$drive\spacer.bin", 'Create')
     try {
@@ -100,21 +102,23 @@ try {
     & compact.exe /C "$drive\compressed.txt" | Out-Null
 
     # A WOF-compacted file in each format. The hashes are taken first, so they
-    # say what the content was and not what anything decoded it to. The mix of
-    # text, x86 calls and noise gives compressed and raw chunks, and the odd
-    # length a short last one.
+    # say what the content was and not what anything decoded it to. Each file is
+    # 64 KB of text and x86 calls, 32 KB of noise, then more of both. The noise
+    # fills whole chunks in every format, so Windows stores those raw. It is kept
+    # small because the image holds it several times over.
     $mix = [IO.MemoryStream]::new()
     $random = [System.Random]::new(3)
     $text = [Text.Encoding]::UTF8.GetBytes('libntfs reads what CompactOS wrote. ' * 40)
-    $noise = [byte[]]::new(40000)
-    1..12 | ForEach-Object {
-        1..20 | ForEach-Object { $mix.Write($text, 0, $text.Length) }
-        1..3000 | ForEach-Object {
+    $noise = [byte[]]::new(32KB)
+    $random.NextBytes($noise)
+    foreach ($end in 64KB, 128KB) {
+        while ($mix.Length -lt $end - 12KB) { $mix.Write($text, 0, $text.Length) }
+        while ($mix.Length -le $end - 5) {
             $mix.WriteByte(0xE8)
             $mix.Write([BitConverter]::GetBytes($random.Next(-40000, 40000)), 0, 4)
         }
-        $random.NextBytes($noise)
-        $mix.Write($noise, 0, $noise.Length)
+        while ($mix.Length -lt $end) { $mix.WriteByte(0) }
+        if ($end -eq 64KB) { $mix.Write($noise, 0, $noise.Length) }
     }
     $mix.Write($text, 0, 777)
     $wofHashes = foreach ($format in 'XPRESS4K', 'XPRESS8K', 'XPRESS16K', 'LZX') {
@@ -157,34 +161,33 @@ try {
 
     # Extended attributes are written by WSL rather than by Windows tooling. If
     # a WSL distribution is installed, write two files through it: one carrying
-    # LXATTRB (mode and ownership) and one also carrying LXXATTR (POSIX extended
-    # attributes).
+    # LXATTRB (mode and ownership) and one carrying a POSIX extended attribute.
     #
-    # The LXXATTR file matters more than its size suggests. LXXATTR is not a
-    # documented structure, so libntfs decodes a layout inferred from what WSL
-    # writes. This is the fixture that confirms the inference against a real
-    # writer; without it, ParseLinuxExtendedAttributes is only ever tested
-    # against bytes libntfs itself produced.
+    # The second matters more than its size suggests. How WSL stores these is not
+    # documented, so only a file WSL wrote can show that libntfs reads them right.
     $wsl = Get-Command wsl.exe -ErrorAction SilentlyContinue
     if ($wsl) {
         $mount = "/mnt/$($partition.DriveLetter.ToString().ToLower())"
 
-        & wsl.exe -e sh -c "echo posix > $mount/wsl-metadata.txt && chmod 754 $mount/wsl-metadata.txt" 2>$null | Out-Null
+        # Without the mountpoint check, a drive WSL has not mounted would send
+        # these files into the distribution's own file system. Without the
+        # metadata mount option, chmod succeeds but records nothing.
+        & wsl.exe -e sh -c "mountpoint -q $mount && cd $mount && echo posix > wsl-metadata.txt && chmod 754 wsl-metadata.txt && { stat -c %a wsl-metadata.txt | grep -qx 754 || { rm wsl-metadata.txt; false; }; }" 2>$null | Out-Null
         $modeOK = ($LASTEXITCODE -eq 0)
 
-        & wsl.exe -e sh -c "echo tagged > $mount/wsl-xattr.txt && setfattr -n user.origin -v corpus $mount/wsl-xattr.txt" 2>$null | Out-Null
+        & wsl.exe -e sh -c "mountpoint -q $mount && cd $mount && echo tagged > wsl-xattr.txt && { setfattr -n user.origin -v corpus wsl-xattr.txt || { rm wsl-xattr.txt; false; }; }" 2>$null | Out-Null
         $xattrOK = ($LASTEXITCODE -eq 0)
 
         if ($modeOK) {
             Write-Host 'Wrote a file through WSL, so the image carries LXATTRB'
         } else {
-            Write-Warning 'WSL is present but could not write to the volume; the image has no LXATTRB'
+            Write-Warning 'WSL could not store a mode on the volume (is the drive mounted, with the metadata option?); the image has no LXATTRB'
         }
 
         if ($xattrOK) {
-            Write-Host 'Set a POSIX extended attribute, so the image carries LXXATTR'
+            Write-Host 'Set a POSIX extended attribute through WSL'
         } else {
-            Write-Warning 'Could not set a POSIX extended attribute (is attr installed? try: sudo apt install attr). The image has no LXXATTR, and ParseLinuxExtendedAttributes stays unvalidated against a real writer.'
+            Write-Warning 'Could not set a POSIX extended attribute (is attr installed? try: sudo apt install attr). TestCorpusLinuxExtendedAttributes will skip.'
         }
     } else {
         Write-Warning 'No WSL found; the image will have no extended attributes'

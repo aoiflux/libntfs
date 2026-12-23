@@ -184,7 +184,7 @@ Implemented:
   symlinks
 - WSL POSIX metadata decoding (mode, owner, group, POSIX timestamps) from both
   the WSL2 LXATTRB layout and WSL1's separate attributes, plus POSIX extended
-  attributes from LXXATTR
+  attributes
 - Security descriptor parsing with $Secure lookup (owner, group, DACL, SACL)
 - USN change journal parsing from a volume or an extracted $J file
 - $LogFile transaction log parsing, including records split across page
@@ -1028,7 +1028,7 @@ map streams that are not reachable as a `File` — `$Bitmap`, `$Secure:$SDS`,
 
 Extended attributes are where the Windows Subsystem for Linux keeps POSIX
 metadata that no Windows tool surfaces: `LXATTRB` holds mode, owner, and the
-POSIX timestamps, `LXXATTR` holds user extended attributes, and `$LXUID`,
+POSIX timestamps, `LX.<NAME>` or `LXXATTR` holds user extended attributes, and `$LXUID`,
 `$LXGID`, and `$LXMOD` carry those fields for files created by WSL1.
 
 ```go
@@ -1105,7 +1105,7 @@ time rather than 1970, so an absent timestamp does not become a 1970 entry in a
 timeline.
 
 POSIX extended attributes — the `user.*` and `security.*` names `getfattr` shows
-— live in a separate `LXXATTR` attribute:
+— are stored apart from those:
 
 ```go
 xattrs, err := file.LinuxExtendedAttributes()
@@ -1118,14 +1118,20 @@ for _, x := range xattrs {
 }
 ```
 
-A file commonly has `LXATTRB` and not `LXXATTR`, so an empty result is the normal
-case rather than a failure.
+Most files have none, so an empty result is the normal case rather than a
+failure. If one is damaged, the others are returned with an error matching
+`ErrInvalidExtendedAttribute`.
 
-`LXXATTR` is worth one caveat: it is not a documented structure. The layout
-libntfs decodes matches what WSL writes, but Microsoft publishes no specification
-for it. Every field is bounds-checked against the buffer, so a layout change
-surfaces as a parse error rather than as plausible nonsense — but validate
-against your own corpus before relying on it.
+Microsoft documents neither of the two forms libntfs reads:
+
+- WSL2 stores one set on a Windows drive as an NTFS extended attribute of its
+  own, `LX.USER.ORIGIN` for `user.origin`. This is checked against a file WSL2
+  wrote. NTFS keeps these names in capitals, so libntfs gives them in lower case,
+  and any capitals the name had are lost.
+- `LXXATTR` packs several into one attribute. Its layout is inferred and has not
+  been checked against a file WSL wrote. Every field is bounds-checked, so a wrong
+  layout should surface as an error, but validate it against your own data before
+  relying on it.
 
 ## USN Change Journal
 

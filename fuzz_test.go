@@ -359,6 +359,33 @@ func FuzzParseLinuxExtendedAttributes(f *testing.F) {
 	})
 }
 
+// FuzzLinuxExtendedAttributes covers every form WSL stores them in, from the $EA
+// value down.
+func FuzzLinuxExtendedAttributes(f *testing.F) {
+	f.Add(buildEAValue(
+		buildEAEntry("LX.USER.ORIGIN", []byte("lxeacorpus"), 0, 0),
+		buildEAEntry("$LXXATTR", buildLXXATTRValue([2]string{"user.a", "1"}), 0, 0),
+		buildEAEntry("LX.USER.BAD", []byte("lxe"), 0, 0),
+	))
+	f.Add([]byte{})
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		eas, _ := ParseExtendedAttributes(data)
+		attrs, err := linuxExtendedAttributes(eas)
+		if err != nil && !errors.Is(err, ErrInvalidExtendedAttribute) {
+			t.Fatalf("unexpected error type: %v", err)
+		}
+
+		total := 0
+		for _, attr := range attrs {
+			total += len(attr.Name) + len(attr.Value)
+		}
+		if total > len(data) {
+			t.Fatalf("%d attributes claim %d bytes from a %d byte value", len(attrs), total, len(data))
+		}
+	})
+}
+
 func FuzzParseLinuxAttributes(f *testing.F) {
 	now := time.Unix(1_700_000_000, 0).UTC()
 	f.Add(buildLXATTRBValue(0o100644, 1000, 1000, 0, now, now, now))

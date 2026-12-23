@@ -589,10 +589,9 @@ func TestCorpusExtendedAttributes(t *testing.T) {
 	}
 }
 
-// TestCorpusLinuxExtendedAttributes is the fixture LXXATTR most needs. The
-// structure is not documented by Microsoft, so libntfs decodes a layout inferred
-// from what WSL writes; every other test of it feeds bytes libntfs itself built,
-// which would agree with a wrong inference. This one does not.
+// TestCorpusLinuxExtendedAttributes reads an attribute WSL itself set. Microsoft
+// documents no layout for these, and tests on bytes libntfs built would agree
+// with a wrong guess: this one showed that WSL2 does not use LXXATTR here.
 func TestCorpusLinuxExtendedAttributes(t *testing.T) {
 	requireFixtureCorpus(t)
 

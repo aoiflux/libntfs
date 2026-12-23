@@ -363,6 +363,77 @@ func TestFileLinuxExtendedAttributesIndependentOfLXATTRB(t *testing.T) {
 	}
 }
 
+// TestFileLinuxExtendedAttributesStoredSeparately uses the $EA value WSL2 wrote
+// for `setfattr -n user.origin -v corpus` on a Windows drive: one NTFS attribute
+// for each POSIX one, not an LXXATTR.
+func TestFileLinuxExtendedAttributesStoredSeparately(t *testing.T) {
+	written := []byte("\x24\x00\x00\x00\x00\x0e\x0a\x00LX.USER.ORIGIN\x00lxeacorpus\x00\x00\x00")
+
+	_, f := openFragmentTestFile(t, "wsl-xattr.txt",
+		buildResidentAttr(AttrTypeEA, 2, written))
+
+	attrs, err := f.LinuxExtendedAttributes()
+	if err != nil {
+		t.Fatalf("LinuxExtendedAttributes failed: %v", err)
+	}
+	if len(attrs) != 1 || attrs[0].Name != "user.origin" || string(attrs[0].Value) != "corpus" {
+		t.Fatalf("expected user.origin=corpus, got %q", attrs)
+	}
+}
+
+func TestFileLinuxExtendedAttributesCollectsEveryForm(t *testing.T) {
+	value := buildEAValue(
+		buildEAEntry("LX.USER.EMPTY", []byte("lxea"), 0, 0),
+		buildEAEntry("VENDOR.TAG", []byte("payload"), 0, 0),
+		buildEAEntry("$LXXATTR", buildLXXATTRValue([2]string{"user.packed", "1"}), 0, 0),
+		buildEAEntry("LX.USER.CAF\xc9", []byte("lxea2"), 0, 0),
+	)
+
+	_, f := openFragmentTestFile(t, "mixed.txt",
+		buildResidentAttr(AttrTypeEA, 2, value))
+
+	attrs, err := f.LinuxExtendedAttributes()
+	if err != nil {
+		t.Fatalf("LinuxExtendedAttributes failed: %v", err)
+	}
+
+	want := [][2]string{{"user.empty", ""}, {"user.packed", "1"}, {"user.caf\xc9", "2"}}
+	if len(attrs) != len(want) {
+		t.Fatalf("expected %d attributes, got %q", len(want), attrs)
+	}
+	for i, pair := range want {
+		if attrs[i].Name != pair[0] || string(attrs[i].Value) != pair[1] {
+			t.Errorf("attribute %d is %q=%q, want %q=%q", i, attrs[i].Name, attrs[i].Value, pair[0], pair[1])
+		}
+	}
+}
+
+// TestFileLinuxExtendedAttributesReportsDamage checks that a bad attribute is
+// reported and does not hide the ones that read.
+func TestFileLinuxExtendedAttributesReportsDamage(t *testing.T) {
+	good := buildEAEntry("LX.USER.GOOD", []byte("lxeayes"), 0, 0)
+
+	for name, bad := range map[string][]byte{
+		"no marker":        buildEAEntry("LX.USER.BAD", []byte("plain"), 0, 0),
+		"truncated marker": buildEAEntry("LX.USER.BAD", []byte("lxe"), 0, 0),
+		"no name":          buildEAEntry("LX.", []byte("lxea1"), 0, 0),
+		"short LXXATTR":    buildEAEntry("$LXXATTR", []byte{1, 2}, 0, 0),
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, f := openFragmentTestFile(t, "damaged.txt",
+				buildResidentAttr(AttrTypeEA, 2, buildEAValue(bad, good)))
+
+			attrs, err := f.LinuxExtendedAttributes()
+			if !errors.Is(err, ErrInvalidExtendedAttribute) {
+				t.Errorf("expected ErrInvalidExtendedAttribute, got %v", err)
+			}
+			if len(attrs) != 1 || attrs[0].Name != "user.good" || string(attrs[0].Value) != "yes" {
+				t.Errorf("expected user.good=yes alongside the error, got %q", attrs)
+			}
+		})
+	}
+}
+
 func TestFileLinuxAttributesAbsent(t *testing.T) {
 	_, f := openFragmentTestFile(t, "plain.txt",
 		buildResidentAttr(AttrTypeData, 2, []byte("no eas")))

@@ -40,8 +40,8 @@ type EAInfo struct {
 //
 // The Windows Subsystem for Linux stores POSIX metadata here, which is the main
 // forensic use for extended attributes on a modern volume: LXATTRB holds mode,
-// owner, and the POSIX timestamps; LXXATTR holds user extended attributes; and
-// $LXUID, $LXGID, and $LXMOD carry those fields for files created by WSL1.
+// owner, and the POSIX timestamps; LX.<NAME> or LXXATTR holds user extended
+// attributes; and $LXUID, $LXGID, and $LXMOD carry those fields for files created by WSL1.
 type ExtendedAttribute struct {
 	Name  string // ASCII name as stored
 	Value []byte // Opaque value bytes
