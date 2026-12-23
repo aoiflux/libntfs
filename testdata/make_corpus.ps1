@@ -26,9 +26,9 @@
     .\testdata\make_corpus.ps1
 
 .NOTES
-    The image is committed so tests need no tooling to run. Regenerate it only
-    when the fixture set changes, and read the size delta before committing:
-    the volume is mostly zeros and should compress to well under a megabyte.
+    The image is not committed, and git ignores it: Windows writes the SID of the
+    account that ran this script into the volume. Without the image, the tests
+    that need it are skipped.
 #>
 
 [CmdletBinding()]

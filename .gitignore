@@ -37,6 +37,7 @@ build/
 
 # Test artifacts
 *.img
+*.img.gz
 *.dd
 test_volumes/
 
