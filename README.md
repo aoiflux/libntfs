@@ -1582,7 +1582,9 @@ opening every record of a walk.
 
 A record that parses but is not whole says so too. `AttributeListError`
 matches `ErrIncompleteAttributeList`, and also `ErrForeignExtensionRecord` when
-an extension record its list names belongs to another file.
+an extension record its list names belongs to another file. The error describes
+the first few failures and counts the rest, but `errors.Is` and `errors.As` find
+every kind that occurred.
 `GetStandardInformation` returns `ErrAttributeNotFound` only when the record has
 no `$STANDARD_INFORMATION`; one that is non-resident or too short matches
 `ErrInvalidStandardInformation`, which wraps `ErrInvalidAttribute`, and so does
@@ -1702,7 +1704,7 @@ go test -run '^$' -fuzz FuzzParseReparsePoint -fuzztime 60s
 go test -run '^$' -fuzz FuzzParseDataRuns -fuzztime 60s
 ```
 
-Thirty-seven targets cover every parser fed image bytes; `go test -list 'Fuzz.*' .`
+Thirty-eight targets cover every parser fed image bytes; `go test -list 'Fuzz.*' .`
 lists them. CI replays every seed and every committed crasher under
 `testdata/fuzz` as ordinary subtests on each push, on Linux, Windows and macOS.
 The Fuzz workflow (`.github/workflows/fuzz.yml`) fuzzes every target, 10 minutes

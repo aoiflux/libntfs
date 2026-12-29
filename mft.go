@@ -287,10 +287,70 @@ type attrChunk struct {
 	attr     *Attribute
 }
 
-// maxAttributeListSize bounds the buffer a non-resident $ATTRIBUTE_LIST is read
-// into, since a corrupt RealSize would otherwise size it. Real lists are a few
-// KiB; this is far past any record count a volume can reach.
-const maxAttributeListSize = 64 << 20
+// maxAttributeListSize is the longest $ATTRIBUTE_LIST NTFS allows. A longer one
+// is corrupt or forged, and is refused before a buffer is allocated for it.
+const maxAttributeListSize = 256 << 10
+
+// maxListFailures is how many of a list's failures are described whatever their
+// kind. An entry is cached with its AttributeListError, and records can share
+// the clusters of one forged list, so the error must not grow with the list.
+const maxListFailures = 8
+
+// listFailureSentinels are the errors a caller can test an AttributeListError
+// for with errors.Is. An extension record failing in a new way that callers can
+// test for belongs here too, or the limit on failures can hide it.
+var listFailureSentinels = [...]error{
+	ErrForeignExtensionRecord,
+	ErrMFTEntryUnaddressable,
+	ErrMFTEntryBlank,
+	ErrMFTEntryBAAD,
+	ErrInvalidMFTEntry,
+	ErrUpdateSequence,
+	ErrInvalidAttribute,
+	ErrInvalidDataRun,
+}
+
+// listFailureKinds returns the kinds err matches, a bit for each sentinel and
+// one for an [*IOError].
+func listFailureKinds(err error) (kinds uint) {
+	for i, sentinel := range listFailureSentinels {
+		if errors.Is(err, sentinel) {
+			kinds |= 1 << i
+		}
+	}
+	var ioErr *IOError
+	if errors.As(err, &ioErr) {
+		kinds |= 1 << len(listFailureSentinels)
+	}
+	return kinds
+}
+
+// listFailures collects why parts of an $ATTRIBUTE_LIST could not be merged. It
+// keeps the first maxListFailures, and past those the first of each kind not
+// kept yet, and counts the rest.
+type listFailures struct {
+	kept    []error
+	kinds   uint // of the kept failures
+	omitted int
+}
+
+func (f *listFailures) add(err error) {
+	kinds := listFailureKinds(err)
+	if len(f.kept) >= maxListFailures && kinds&^f.kinds == 0 {
+		f.omitted++
+		return
+	}
+	f.kept = append(f.kept, err)
+	f.kinds |= kinds
+}
+
+// errors returns the failures kept, then the number left out if there are any.
+func (f *listFailures) errors() []error {
+	if f.omitted == 0 {
+		return f.kept
+	}
+	return append(f.kept, fmt.Errorf("and %d more", f.omitted))
+}
 
 // resolveAttributeList merges attributes from MFT extension records into the
 // base entry.  For non-resident attributes split across multiple records (e.g.
@@ -300,9 +360,9 @@ const maxAttributeListSize = 64 << 20
 // The merge goes as far as the volume allows: a part that cannot be read or
 // found, or that sits in an extension record now another file's, is left out,
 // and the rest is still merged, because a damaged file's other attributes are
-// still worth reading. Every part left out is reported in the returned error,
-// which [MFTEntry.AttributeListError] hands to callers; nil means the list was
-// merged whole.
+// still worth reading. The returned error, which [MFTEntry.AttributeListError]
+// hands to callers, describes or counts every part left out; nil means the list
+// was merged whole.
 func (v *Volume) resolveAttributeList(entry *MFTEntry, entryNum uint64) error {
 	listData, err := v.readAttributeList(entry)
 	if err != nil {
@@ -316,7 +376,7 @@ func (v *Volume) resolveAttributeList(entry *MFTEntry, entryNum uint64) error {
 	if err != nil {
 		return incompleteAttributeList(entryNum, fmt.Errorf("parse list: %w", err))
 	}
-	var failures []error
+	var failures listFailures
 
 	// Collect extension-record chunks per logical attribute (type + name).
 	// We keep startVCN from the attribute list entry, not from the attribute
@@ -341,7 +401,7 @@ func (v *Volume) resolveAttributeList(entry *MFTEntry, entryNum uint64) error {
 		if extNum == MFTEntryMFT {
 			// Record 0 is the $MFT's own, never another file's extension, so
 			// a list naming it is damaged and the attribute is lost.
-			failures = append(failures, fmt.Errorf("attribute 0x%X %q (id %d) is listed in record 0, the $MFT's own",
+			failures.add(fmt.Errorf("attribute 0x%X %q (id %d) is listed in record 0, the $MFT's own",
 				listEntry.AttributeType, listEntry.Name, listEntry.AttributeID))
 			continue
 		}
@@ -358,7 +418,7 @@ func (v *Volume) resolveAttributeList(entry *MFTEntry, entryNum uint64) error {
 			}
 			if fetchErr != nil {
 				unusable[extNum] = true
-				failures = append(failures, fetchErr)
+				failures.add(fetchErr)
 				continue
 			}
 			extCache[extNum] = extEntry
@@ -366,7 +426,7 @@ func (v *Volume) resolveAttributeList(entry *MFTEntry, entryNum uint64) error {
 
 		attr := matchAttributeListEntry(extEntry, listEntry, claimed)
 		if attr == nil {
-			failures = append(failures, fmt.Errorf("attribute 0x%X %q (id %d) not found in extension record %d",
+			failures.add(fmt.Errorf("attribute 0x%X %q (id %d) not found in extension record %d",
 				listEntry.AttributeType, listEntry.Name, listEntry.AttributeID, extNum))
 			continue
 		}
@@ -494,7 +554,7 @@ func (v *Volume) resolveAttributeList(entry *MFTEntry, entryNum uint64) error {
 		}
 	}
 
-	return incompleteAttributeList(entryNum, failures...)
+	return incompleteAttributeList(entryNum, failures.errors()...)
 }
 
 // readAttributeList returns the value of entry's $ATTRIBUTE_LIST, or nil when it
@@ -570,9 +630,15 @@ func incompleteAttributeList(entryNum uint64, failures ...error) error {
 // extents held in the missing records are absent, and a run list built from it
 // maps part of the stream. It is nil when the entry has no list or the list was
 // merged whole, and for an entry not read through a Volume. A non-nil error is
-// an [*MFTError] on the base record that matches [ErrIncompleteAttributeList]
-// and joins each failure. A volume opened with Options.Strict refuses such a
-// record in [Volume.Open] with a [*StrictError] (check "attribute-list").
+// an [*MFTError] on the base record that matches [ErrIncompleteAttributeList].
+// A volume opened with Options.Strict refuses such a record in [Volume.Open]
+// with a [*StrictError] (check "attribute-list").
+//
+// The error joins the first few failures and says how many more there were, so
+// that a forged list cannot make it large. errors.Is and errors.As still find
+// every kind of failure that occurred, such as a disk read's [*IOError],
+// wherever it was in the list. A list longer than the 256 KiB NTFS allows is
+// not read, and the error then matches [ErrInvalidAttribute].
 func (e *MFTEntry) AttributeListError() error {
 	return e.attrListErr
 }

@@ -417,6 +417,10 @@ func (e *StreamError) Unwrap() error {
 // $SII lists, with why its mirror copy failed too. errors.As finds the
 // [*StreamError] of a stretch that would not read, and errors.Is matches
 // ErrInvalidSecurityDescriptor for a copy that read but did not parse.
+//
+// Only the first 256 lost IDs say what was wrong with such a copy. The rest
+// share an Err saying that the details were left out, so that a forged $SDS
+// cannot make them large; what errors.As and errors.Is find is the same.
 type SecurityDescriptorError struct {
 	SecurityID uint32     // The security ID whose descriptor was lost
 	Offset     uint64     // Where its entry lies in $SDS

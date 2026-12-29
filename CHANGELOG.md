@@ -2,6 +2,40 @@
 
 All notable changes to libntfs are recorded here. Versions follow the git tags.
 
+## v0.5.1
+
+A forged image can no longer make the library hold large amounts of memory in
+error values. No exported name changes, and an undamaged volume reads as before.
+
+### Security
+
+- **The error `AttributeListError` returns has a fixed upper bound.** It joined
+  one error for every `$ATTRIBUTE_LIST` entry that could not be merged, and the
+  record cache kept it while the volume was open. Records can share the clusters
+  of one list, so a small forged image was enough: 200 records sharing a 256 KiB
+  list held over 300 MB. Anyone who opens untrusted images with v0.4.0 or v0.5.0
+  is affected; older versions were not checked. Wrong file data is not known to
+  have been returned.
+- **Security IDs lost from `$Secure` take less memory.** Each one kept its own
+  description of the damage, 356 to 684 bytes for as few as 32 bytes of a forged
+  `$SDS`. Only the first 256 are now described in full. Memory still grows with
+  the number of lost IDs, more slowly.
+
+### Changed
+
+- `AttributeListError` joins the first 8 failures and the first of each kind not
+  among them, 17 at most, then says how many more there were. `errors.Is` and
+  `errors.As` find every kind they found before, including
+  `ErrForeignExtensionRecord` and `*IOError`, wherever it was in the list. A
+  caller that unwraps the error to list every failure no longer sees them all.
+- An `$ATTRIBUTE_LIST` longer than 256 KiB, the most NTFS allows, is refused
+  without being read, with an error matching `ErrInvalidAttribute`. The limit
+  was 64 MiB.
+- Every lost security ID still has its own `*SecurityDescriptorError` with its
+  offset and reason. Past the first 256, `Err` says that the details were left
+  out; it still matches `ErrInvalidSecurityDescriptor` and holds the
+  `*StreamError` of a stretch that would not read.
+
 ## v0.5.0
 
 A file compacted by the Windows Overlay Filter (CompactOS, `compact /exe`) now

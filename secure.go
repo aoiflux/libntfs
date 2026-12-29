@@ -22,6 +22,16 @@ const sdsChunkSize = 1 << 20
 // NTFS writes $SDS in 256 KiB blocks, each followed by a copy of itself.
 const sdsMirrorDistance = 256 << 10
 
+// maxDetailedSDSLosses is how many lost security IDs are described in full. The
+// table is kept for the life of the Volume, and a forged $SDS can lose an ID
+// every 32 bytes, each description taking several times that.
+const maxDetailedSDSLosses = 256
+
+// errSDSDetailOmitted is the one cause shared by every ID lost past
+// maxDetailedSDSLosses to a copy that read but did not hold its descriptor.
+var errSDSDetailOmitted = fmt.Errorf("%w: details left out, as %d lost security IDs are already described",
+	ErrInvalidSecurityDescriptor, maxDetailedSDSLosses)
+
 // sdsStreamName names $SDS in the errors a walk returns.
 const sdsStreamName = "$Secure:" + SDSStreamName
 
@@ -315,11 +325,12 @@ func (v *Volume) loadSecurity(ctx context.Context) (*securityTable, error) {
 	}
 
 	table.damaged = make(map[uint32]*SecurityDescriptorError)
-	for id, at := range listed {
+	// In ID order, so that the same IDs are described in full every time.
+	for _, id := range slices.Sorted(maps.Keys(listed)) {
 		if _, ok := table.descriptors[id]; ok {
 			continue
 		}
-		sd, lost := table.listedCopy(sds, id, at)
+		sd, lost := table.listedCopy(sds, id, listed[id])
 		if sd != nil {
 			table.descriptors[id] = sd
 			continue
@@ -363,7 +374,8 @@ func (t *securityTable) lostError() error {
 
 // listedCopy reads security ID id's descriptor from the $SDS entry $SII places
 // at at, or failing that from the entry's mirror copy. When neither yields it,
-// the error says what happened to each.
+// the error says what happened to each, in brief once maxDetailedSDSLosses IDs
+// are damaged.
 func (t *securityTable) listedCopy(sds []byte, id uint32, at sdsLocation) (*SecurityDescriptor, *SecurityDescriptorError) {
 	sd, reason, err := t.sdsCopy(sds, id, at.offset, at.length)
 	if sd != nil {
@@ -382,7 +394,31 @@ func (t *securityTable) listedCopy(sds []byte, id uint32, at sdsLocation) (*Secu
 		errs = append(errs, fmt.Errorf("mirror copy: %w", copyErr))
 	}
 
-	return nil, &SecurityDescriptorError{SecurityID: id, Offset: at.offset, Reason: reason, Err: errors.Join(errs...)}
+	if len(t.damaged) >= maxDetailedSDSLosses {
+		errs = briefSDSCauses(errs)
+	}
+	cause := errs[0]
+	if len(errs) > 1 {
+		cause = errors.Join(errs...)
+	}
+	return nil, &SecurityDescriptorError{SecurityID: id, Offset: at.offset, Reason: reason, Err: cause}
+}
+
+// briefSDSCauses replaces why each copy was lost with errors that exist already:
+// the lost stretch it lies in, or errSDSDetailOmitted.
+func briefSDSCauses(errs []error) []error {
+	var brief []error
+	for _, err := range errs {
+		cause := errSDSDetailOmitted
+		var stretch *StreamError
+		if errors.As(err, &stretch) {
+			cause = stretch
+		}
+		if !slices.Contains(brief, cause) {
+			brief = append(brief, cause)
+		}
+	}
+	return brief
 }
 
 // sdsCopy reads security ID id's descriptor from the length-byte $SDS entry at
@@ -450,7 +486,7 @@ func (f *File) listedSecurityIDs() (map[uint32]sdsLocation, error) {
 
 // parseSDSStream walks $SDS and returns its descriptors keyed by security ID,
 // and, for each ID whose entry header it found but no copy of which parsed,
-// why the first copy did not.
+// why the first copy did not, in brief past maxDetailedSDSLosses IDs.
 //
 // $SDS repeats its contents in mirrored blocks, so entries are deduplicated by
 // security ID rather than by modelling the block layout. Malformed entries are
@@ -485,9 +521,12 @@ func parseSDSStream(sds []byte) (map[uint32]*SecurityDescriptor, map[uint32]*Sec
 				descriptors[securityID] = sd
 				delete(unparsed, securityID)
 			case unparsed[securityID] == nil:
+				cause := errSDSDetailOmitted
+				if len(unparsed) < maxDetailedSDSLosses {
+					cause = fmt.Errorf("the entry at 0x%X: %w", offset, err)
+				}
 				unparsed[securityID] = &SecurityDescriptorError{
-					SecurityID: securityID, Offset: uint64(offset), Reason: SkipCorruptRecord,
-					Err: fmt.Errorf("the entry at 0x%X: %w", offset, err),
+					SecurityID: securityID, Offset: uint64(offset), Reason: SkipCorruptRecord, Err: cause,
 				}
 			}
 		}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -587,4 +588,186 @@ func TestSecurityWalkConcurrentCallbacksDoNotMix(t *testing.T) {
 			t.Fatalf("walker %d lookup of 257 = %v, want ErrInvalidSecurityDescriptor", i, r.err)
 		}
 	}
+}
+
+// lostSDSGroup is a run of security IDs, packed into one cluster of $SDS, whose
+// descriptor no copy yields. A copy that reads is too short to parse.
+type lostSDSGroup struct {
+	ids                   int
+	primaryBad, mirrorBad bool // that copy's cluster fails to read
+	brief                 bool // the reason is given without its details
+}
+
+// lostSDSGroups fills the first two clusters with as many IDs as are described
+// in full, then loses more in each way an ID can be lost.
+var lostSDSGroups = []lostSDSGroup{
+	{ids: 128},
+	{ids: 128},
+	{ids: 16, brief: true},
+	{ids: 16, mirrorBad: true, brief: true},
+	{ids: 16, primaryBad: true, brief: true},
+	{ids: 16, primaryBad: true, mirrorBad: true},
+}
+
+const lostSDSFirstID = 256
+
+// openLostSDSVolume opens a volume whose $SDS holds lostSDSGroups, one cluster
+// each and mirrored, every ID listed in $SII when listed is set.
+func openLostSDSVolume(t testing.TB, listed bool) *Volume {
+	t.Helper()
+	const (
+		primary     = 12 // image cluster of the first copies
+		mirror      = 20
+		indexStart  = 28
+		perBlock    = 90
+		entryLength = 32
+	)
+	groups := len(lostSDSGroups)
+	g := defaultTestGeometry
+	g.totalClusters = 40
+
+	contents := make(map[int][]byte)
+	var bad [][2]int64
+	fail := func(cluster int) {
+		bad = append(bad, [2]int64{int64(cluster) * sdsTestCluster, int64(cluster+1) * sdsTestCluster})
+	}
+	var headers [][]byte
+	id := uint32(lostSDSFirstID)
+	for i, group := range lostSDSGroups {
+		var block []byte
+		for range group.ids {
+			offset := uint64(i*sdsTestCluster + len(block))
+			entry := buildSDSEntry(id, offset, make([]byte, entryLength-SDSEntryHeaderSize))
+			headers = append(headers, slices.Clone(entry[:SDSEntryHeaderSize]))
+			block = append(block, entry...)
+			id++
+		}
+		contents[primary+i], contents[mirror+i] = block, block
+		if group.primaryBad {
+			fail(primary + i)
+		}
+		if group.mirrorBad {
+			fail(mirror + i)
+		}
+	}
+
+	attrs := [][]byte{buildNamedRunsAttr(t, AttrTypeData, 2, SDSStreamName, []DataRun{
+		{StartCluster: primary, LengthClusters: uint64(groups)},
+		{LengthClusters: uint64(sdsTestMirrorVCN - groups), IsSparse: true},
+		{StartCluster: mirror, LengthClusters: uint64(groups)},
+	}, uint64(sdsMirrorDistance+groups*sdsTestCluster))}
+
+	if listed {
+		var root [][]byte
+		blocks := 0
+		for len(headers) > 0 {
+			n := min(perBlock, len(headers))
+			var leaf [][]byte
+			for _, h := range headers[:n] {
+				leaf = append(leaf, testViewIndexEntry(h[4:8], h, noSubNode))
+			}
+			leaf = append(leaf, testIndexEnd(noSubNode))
+			contents[indexStart+blocks] = testIndexBlock(t, sdsTestCluster, int64(blocks), false, leaf...)
+			if headers = headers[n:]; len(headers) == 0 {
+				root = append(root, testIndexEnd(int64(blocks)))
+			} else {
+				root = append(root, testViewIndexEntry(headers[0][4:8], headers[0], int64(blocks)))
+				headers = headers[1:]
+			}
+			blocks++
+		}
+		attrs = append(attrs,
+			buildNamedResidentAttr(AttrTypeIndexRoot, 3, siiIndexName, testIndexRoot(0, CollationULong, sdsTestCluster, true, root...)),
+			testNamedIndexAllocationAttr(t, 4, siiIndexName, indexStart, uint64(blocks), sdsTestCluster))
+	}
+
+	record := buildTestMFTRecord(t, testRecordOpts{
+		flags: MFTFlagInUse | MFTFlagViewIndex, sequenceNum: 1, name: "$Secure", namespace: NamespaceWin32,
+		extraAttrs: attrs,
+	})
+	image := buildTestNTFSImageGeometry(t, g, map[uint64][]byte{MFTEntrySecure: record})
+	for cluster, b := range contents {
+		copy(image[cluster*sdsTestCluster:], b)
+	}
+	vol, err := Open(&faultyReaderAt{data: image, bad: bad})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { vol.Close() })
+	return vol
+}
+
+// TestLostSecurityIDsDetailIsBounded: up to v0.5.0 every lost ID carried its own
+// description of the damage, hundreds of bytes for as few as 32 of a forged
+// $SDS. Every ID is still reported, with where it lies and what can be tested
+// for, but only the first 256 are described in full.
+func TestLostSecurityIDsDetailIsBounded(t *testing.T) {
+	const omitted = "details left out"
+
+	for _, listed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("listed in $SII %t", listed), func(t *testing.T) {
+			vol, again := openLostSDSVolume(t, listed), openLostSDSVolume(t, listed)
+			var shared error
+			id := uint32(lostSDSFirstID)
+			for i, group := range lostSDSGroups {
+				for n := range group.ids {
+					_, err := vol.SecurityDescriptorByID(id)
+					_, err2 := again.SecurityDescriptorByID(id)
+					if err == nil || err2 == nil || err.Error() != err2.Error() {
+						t.Fatalf("security ID %d: %v, then %v on the same image", id, err, err2)
+					}
+					// Without $SII only a copy that reads shows the ID exists.
+					if !listed && (group.primaryBad || group.mirrorBad) {
+						id++
+						continue
+					}
+
+					reason, offset := SkipCorruptRecord, uint64(i*sdsTestCluster+n*32)
+					if group.primaryBad {
+						reason = SkipReadError
+					}
+					var lost *SecurityDescriptorError
+					if !errors.As(err, &lost) || lost.SecurityID != id || lost.Offset != offset || lost.Reason != reason {
+						t.Fatalf("security ID %d: %#v, want a *SecurityDescriptorError at 0x%X, %s", id, err, offset, reason)
+					}
+					parsed := !group.primaryBad || !group.mirrorBad
+					if got := errors.Is(err, ErrInvalidSecurityDescriptor); got != parsed {
+						t.Fatalf("security ID %d matches ErrInvalidSecurityDescriptor: %t, want %t: %v", id, got, parsed, err)
+					}
+					var stretch *StreamError
+					if got, want := errors.As(err, &stretch), group.primaryBad || group.mirrorBad; got != want {
+						t.Fatalf("security ID %d holds a *StreamError: %t, want %t: %v", id, got, want, err)
+					}
+					if got := strings.Contains(err.Error(), omitted); got != group.brief {
+						t.Fatalf("security ID %d says %q: %t, want %t: %v", id, omitted, got, group.brief, err)
+					}
+					if group.brief && !group.primaryBad && !group.mirrorBad {
+						if shared == nil {
+							shared = lost.Err
+						}
+						if lost.Err != shared {
+							t.Fatalf("security ID %d has a cause of its own: %v", id, lost.Err)
+						}
+					}
+					id++
+				}
+			}
+		})
+	}
+
+	t.Run("every ID is reported", func(t *testing.T) {
+		var want []uint32
+		for _, group := range lostSDSGroups {
+			for range group.ids {
+				want = append(want, lostSDSFirstID+uint32(len(want)))
+			}
+		}
+		var got []uint32
+		for _, s := range walkSDS(openLostSDSVolume(t, true), SecurityWalkConfig{}, true).skips {
+			got = append(got, s.id)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("OnSkip called for %d IDs, want %d: %v", len(got), len(want), got)
+		}
+	})
 }

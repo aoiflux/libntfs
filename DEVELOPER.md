@@ -44,7 +44,10 @@ go build
    - Handles update sequence arrays (fixups); `ApplyFixup` and `ProtectFixup`
      are the exported codec
    - Merges `$ATTRIBUTE_LIST` extension records, matching by attribute ID, and
-     keeps every part it could not merge on the entry (`AttributeListError`).
+     reports what it could not merge on the entry (`AttributeListError`).
+     `listFailures` bounds that error, since records can share one forged list:
+     it describes the first few failures and the first of each kind, and counts
+     the rest. A new error callers can test for belongs in its table.
      `extensionOwnerError` merges only a record whose header names the file
      back, with the sequence number too while the file is in use; any other is
      another file's (`ErrForeignExtensionRecord`)
